@@ -1,0 +1,6 @@
+build/
+build_manual/
+*.o
+data/
+compile_commands.json
+.DS_Store
