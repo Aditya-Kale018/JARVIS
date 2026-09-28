@@ -13,10 +13,17 @@ namespace jarvis {
 
 class UI {
 public:
+    // Screen & view transitions
+    static void clearScreen();
+    static void pause(const std::string& prompt = "Press [Enter] to return to Main Dashboard...");
+
+    // Human-centric banners & dashboard
+    static void printEmpathyGreeting(const UserState& state);
     static void printHeader(const std::string& title);
     static void printDashboard(const UserState& state, std::size_t taskCount, int urgentCount, int conflictCount);
     static void printMainMenu();
 
+    // Dedicated screen views
     static void displayTaskList(const std::vector<Task>& tasks);
     static void displayRecommendation(const Recommendation& rec);
     static void displayConflicts(const std::vector<Conflict>& conflicts);
@@ -31,7 +38,7 @@ public:
     static bool confirm(const std::string& prompt);
 
 private:
-    static std::string visualMeter(int percent, int width = 10);
+    static std::string visualMeter(int percent, int width = 10, bool invertColors = false);
     static std::string formatDate(TimePoint tp);
 };
 
