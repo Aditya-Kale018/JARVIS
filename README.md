@@ -1,39 +1,23 @@
 # J.A.R.V.I.S.
 
 **Judgement and Adaptive Reasoning Virtual Intelligence System**  
-A terminal-based, offline, deterministic decision-support tool written in modern C++17. JARVIS evaluates your current situation (energy, stress, available time, battery) against your tasks and tells you what to do right now — with transparent, rule-based scoring and risk analysis.
-
-Zero external dependencies, no AI/ML, no network required.
+A clean, lightweight C++ terminal assistant that tells you what task to work on right now based on your energy, time, and task priority.
 
 ---
 
-## 🚀 Quick Start
+## 🚀 How to Run
 
-### Build with CMake
+### Option 1: Direct Compile (Recommended)
 ```bash
-mkdir -p build && cd build
-cmake ..
-make
-```
-
-### Or Compile Directly (Zero Setup)
-```bash
-g++ -std=c++17 src/main.cpp -o jarvis
-```
-
----
-
-## 💻 Run the Application
-
-```bash
-./build/jarvis
-# or
+g++ -std=c++17 main.cpp -o jarvis
 ./jarvis
 ```
 
-### Run Built-in Unit Tests
+### Option 2: Using CMake
 ```bash
-./build/jarvis --test
+cmake -B build
+cmake --build build
+./build/jarvis
 ```
 
 ---
@@ -42,13 +26,17 @@ g++ -std=c++17 src/main.cpp -o jarvis
 
 ```
 JARVIS/
-├── CMakeLists.txt     # Simple build script
+├── main.cpp           # Entire application in ~300 lines of clean C++
+├── CMakeLists.txt     # Minimal build file
 ├── README.md          # Project guide
-├── data/              # CSV & text persistence
-│   ├── tasks.csv
-│   ├── user_state.txt
-│   ├── history.csv
-│   └── settings.txt
-└── src/
-    └── main.cpp       # Complete application (Clean C++, No header overhead)
+└── data/
+    └── tasks.csv      # Tasks persistence
 ```
+
+---
+
+## 🧠 OOP Concepts Used
+1. **Encapsulation:** `Task` and `UserState` classes protect internal state with getters and validation.
+2. **Abstraction:** Pure virtual base class `Rule` defines the scoring interface.
+3. **Inheritance & Polymorphism:** `PriorityRule`, `EnergyRule`, and `TimeRule` inherit from `Rule` and implement custom scoring evaluated dynamically at runtime.
+4. **Composition:** `TaskManager` owns and manages a collection of `Task` objects.
