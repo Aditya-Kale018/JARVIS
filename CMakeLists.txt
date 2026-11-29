@@ -8,7 +8,5 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(-Wall -Wextra)
 endif()
 
-file(GLOB SOURCES src/*.cpp)
-
-add_executable(jarvis ${SOURCES})
+add_executable(jarvis src/main.cpp)
 target_include_directories(jarvis PRIVATE src)

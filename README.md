@@ -16,56 +16,58 @@ Students and engineers don't struggle because they lack to-do list apps; they st
 
 ---
 
-## 🏗️ Architecture & File Breakdown (12 Files Total)
+## 🏗️ Clean 2-File Architecture
 
-The project strikes the ideal balance between professional modularity and clean, readable code (no over-engineering across 80+ files):
+The entire codebase is structured into **exactly two core files** — one header (`.hpp`) and one implementation (`.cpp`), making it clean, easy to read, and effortless to demonstrate in viva/interviews:
 
 ```
 JARVIS/
-├── CMakeLists.txt        # Clean build script
-├── README.md             # Project documentation
+├── CMakeLists.txt        # Minimal build script
+├── README.md             # Project overview & documentation
 ├── data/                 # Persistent storage
 │   ├── tasks.csv         # Task records with dependencies & categories
-│   └── history.csv       # Decision audit log
+│   └── history.csv       # Past decision audit log
 └── src/
-    ├── Task.hpp          # Task entity definition & enums
-    ├── Task.cpp          # Task validation & string conversion
-    ├── UserState.hpp     # User cognitive & hardware state
-    ├── Rule.hpp          # Abstract Rule base & concrete rule declarations
-    ├── Rule.cpp          # Scoring algorithms & cycle detection logic
-    ├── DecisionEngine.hpp# Pipeline, conflict detector & simulator headers
-    ├── DecisionEngine.cpp# 7-factor evaluation, workload audit & what-if engine
-    ├── Storage.hpp       # File persistence & task manager declarations
-    ├── Storage.cpp       # CSV parsing, CRUD operations & history logger
-    ├── UI.hpp            # Terminal display & input validation declarations
-    ├── UI.cpp            # Visual meters, ASCII tables & interactive CLI
-    └── main.cpp          # App orchestrator & main navigation loop
+    ├── jarvis.hpp        # Unified declarations, enums, structs & class interfaces
+    └── main.cpp          # Full implementations, algorithms, JarvisApp & main()
 ```
+
+### Module Organization (inside `jarvis.hpp` & `main.cpp`)
+Both files are clearly divided into 7 logical sections:
+1. **User State:** Cognitive energy, stress levels, available focus minutes, hardware battery
+2. **Task Model:** Encapsulated task attributes, validations, and custom stream operators (`<<`, `==`)
+3. **Decision Rules (Polymorphism):** Pure virtual `Rule` base interface and 7 concrete rule subclasses
+4. **Decision Engine & What-If Simulator:** Multi-factor scoring, tie-breaking, conflict detection, and counterfactual scenario modeling
+5. **Persistence Manager:** CSV file read/write, history logging, and CRUD operations
+6. **Human-Centric UI:** Empathy greeting banners, ANSI visual progress meters, and screen transitions
+7. **Application Orchestrator:** `JarvisApp` controller with menu navigation and `main()`
 
 ---
 
-## 🧠 OOP Concepts Explored
+## 🧠 Core OOP Concepts Demonstrated
 
 1. **Encapsulation:**
-   - `Task` and `UserState` protect private state variables with validated accessors and setters (`std::clamp` range enforcement).
+   - `Task` and `UserState` hide private data members behind range-validated accessors and mutators (`std::clamp` range enforcement).
 2. **Abstraction:**
-   - Pure virtual base class `Rule` with `virtual RuleResult evaluate(...) const = 0` creates a clean contract for all scoring logic.
+   - Pure virtual base class `Rule` with `virtual RuleResult evaluate(...) const = 0` creates a strict contract for all decision policies.
 3. **Inheritance & Runtime Polymorphism:**
-   - 7 distinct rule classes (`DeadlineRule`, `PriorityRule`, `EnergyRule`, `TimeRule`, `BatteryRule`, `EmergencyRule`, `DependencyRule`) inherit from `Rule` and are evaluated dynamically via `std::vector<std::unique_ptr<Rule>>`.
+   - 7 distinct rule subclasses (`DeadlineRule`, `PriorityRule`, `EnergyRule`, `TimeRule`, `BatteryRule`, `EmergencyRule`, `DependencyRule`) inherit from `Rule` and are evaluated dynamically via `std::vector<std::unique_ptr<Rule>>`.
 4. **Composition:**
-   - `JarvisApp` owns `Storage`, `UserState`, and `DecisionEngine`.
-   - `Storage` strictly owns the collection of `Task` objects.
-5. **Advanced Algorithms:**
-   - **Graph Cycle Detection:** Depth-First Search (DFS) on task prerequisite chains to catch circular dependency deadlocks.
-   - **Piecewise Deadline Urgency:** Multi-tier urgency calculations.
+   - `JarvisApp` coordinates `Storage`, `UserState`, and `DecisionEngine`.
+   - `Storage` manages the collection of `Task` objects.
+5. **Operator Overloading:**
+   - `operator<<` for formatted console printing and `operator==` for identity comparison.
+6. **Advanced Algorithms:**
+   - **Graph Cycle Detection:** Depth-First Search (DFS) on prerequisite dependency chains to prevent deadlock loops.
+   - **Multi-Factor Scoring & Tie Breaking:** Weighted urgency, priority, stamina, and feasibility scoring.
 
 ---
 
 ## 🚀 How to Build & Run
 
-### Direct Single Command (Recommended)
+### Direct Single Command (Instant)
 ```bash
-clang++ -std=c++17 src/*.cpp -Isrc -o jarvis
+clang++ -std=c++17 src/main.cpp -Isrc -o jarvis
 ./jarvis
 ```
 
@@ -73,6 +75,6 @@ clang++ -std=c++17 src/*.cpp -Isrc -o jarvis
 ```bash
 mkdir -p build && cd build
 cmake ..
-make
+cmake --build .
 ./jarvis
 ```
