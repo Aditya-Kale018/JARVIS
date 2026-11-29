@@ -22,15 +22,18 @@ if(APPLE AND NOT TARGET raylib AND NOT RAYLIB_FOUND)
     find_library(RAYLIB_LIBRARY raylib PATHS /opt/homebrew/lib /usr/local/lib)
 endif()
 
+# Find cURL for Email & System Alerts
+find_package(CURL REQUIRED)
+
 add_executable(jarvis src/main.cpp)
-target_include_directories(jarvis PRIVATE src)
+target_include_directories(jarvis PRIVATE src ${CURL_INCLUDE_DIRS})
 
 if(TARGET raylib)
-    target_link_libraries(jarvis PRIVATE raylib)
+    target_link_libraries(jarvis PRIVATE raylib ${CURL_LIBRARIES})
 elseif(RAYLIB_FOUND)
     target_include_directories(jarvis PRIVATE ${RAYLIB_INCLUDE_DIRS})
-    target_link_libraries(jarvis PRIVATE ${RAYLIB_LIBRARIES})
+    target_link_libraries(jarvis PRIVATE ${RAYLIB_LIBRARIES} ${CURL_LIBRARIES})
 elseif(RAYLIB_LIBRARY)
     target_include_directories(jarvis PRIVATE ${RAYLIB_INCLUDE_DIR})
-    target_link_libraries(jarvis PRIVATE ${RAYLIB_LIBRARY} "-framework OpenGL" "-framework Cocoa" "-framework IOKit" "-framework CoreVideo")
+    target_link_libraries(jarvis PRIVATE ${RAYLIB_LIBRARY} ${CURL_LIBRARIES} "-framework OpenGL" "-framework Cocoa" "-framework IOKit" "-framework CoreVideo")
 endif()

@@ -1,5 +1,5 @@
 id,title,category,priority,duration,deadline,energy,laptop,dependsOn,status
-1,Prepare Operating Systems Presentation,ACADEMIC,HIGH,60,,HIGH,1,,PENDING
-2,Complete Data Structures Assignment,ACADEMIC,HIGH,90,,MEDIUM,1,1,PENDING
-3,Gym Cardio Workout,PERSONAL,MEDIUM,45,,HIGH,0,,PENDING
-4,Renew Passport Application,PERSONAL,LOW,30,,LOW,1,,PENDING
+1,Prepare Operating Systems Presentation,ACADEMIC,HIGH,60,1795973023,HIGH,1,,PENDING
+2,Complete Data Structures Assignment,ACADEMIC,HIGH,90,1796016223,MEDIUM,1,1,PENDING
+3,Gym Cardio Workout,PERSONAL,MEDIUM,45,1796124223,HIGH,0,,PENDING
+4,Renew Passport Application,PERSONAL,LOW,30,1796383423,LOW,1,,PENDING

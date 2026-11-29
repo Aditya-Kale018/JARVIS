@@ -15,6 +15,7 @@
 // ============================================================================
 
 #include "jarvis.hpp"
+#include <curl/curl.h>
 #include "raylib.h"
 
 // Prevent Raylib preprocessor macros from colliding with C++ tokens
@@ -1536,65 +1537,354 @@ public:
 };
 
 // ============================================================================
+// SECTION 7: DEADLINE & EMAIL ALERT SERVICE IMPLEMENTATION
+// ============================================================================
+
+namespace {
+std::string currentTimestamp() {
+    auto now = std::chrono::system_clock::now();
+    std::time_t t = std::chrono::system_clock::to_time_t(now);
+    std::tm tmv{};
+#if defined(_WIN32)
+    localtime_s(&tmv, &t);
+#else
+    localtime_r(&t, &tmv);
+#endif
+    char buf[64];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tmv);
+    return std::string(buf);
+}
+
+std::string formatDateTime(TimePoint tp) {
+    std::time_t t = std::chrono::system_clock::to_time_t(tp);
+    std::tm tmv{};
+#if defined(_WIN32)
+    localtime_s(&tmv, &t);
+#else
+    localtime_r(&t, &tmv);
+#endif
+    char buf[64];
+    std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M", &tmv);
+    return std::string(buf);
+}
+} // namespace
+
+std::vector<DeadlineAlert> AlertService::checkDeadlines(const std::vector<Task>& tasks, TimePoint now) {
+    std::vector<DeadlineAlert> alerts;
+    for (const auto& t : tasks) {
+        if (t.status() != TaskStatus::PENDING || !t.deadline().has_value()) {
+            continue;
+        }
+
+        auto diff = *t.deadline() - now;
+        int hours = static_cast<int>(std::chrono::duration_cast<std::chrono::hours>(diff).count());
+
+        DeadlineAlert alert;
+        alert.taskId = t.id();
+        alert.taskTitle = t.title();
+        alert.priority = t.priority();
+        alert.hoursLeft = hours;
+        alert.deadlineFormatted = formatDateTime(*t.deadline());
+
+        if (hours < 0) {
+            alert.urgencyLevel = "OVERDUE";
+            alert.isOverdue = true;
+        } else if (hours <= 24) {
+            alert.urgencyLevel = "CRITICAL (<24h)";
+            alert.isOverdue = false;
+        } else if (hours <= 72) {
+            alert.urgencyLevel = "APPROACHING (<72h)";
+            alert.isOverdue = false;
+        } else {
+            alert.urgencyLevel = "SCHEDULED (>72h)";
+            alert.isOverdue = false;
+        }
+        alerts.push_back(alert);
+    }
+
+    std::sort(alerts.begin(), alerts.end(), [](const DeadlineAlert& a, const DeadlineAlert& b) {
+        if (a.isOverdue != b.isOverdue) return a.isOverdue > b.isOverdue;
+        return a.hoursLeft < b.hoursLeft;
+    });
+
+    return alerts;
+}
+
+void AlertService::sendDesktopNotification(const std::string& title, const std::string& message) {
+#ifdef __APPLE__
+    std::string safeTitle = title;
+    std::string safeMsg = message;
+    for (char& c : safeTitle) { if (c == '"' || c == '\'' || c == '`') c = ' '; }
+    for (char& c : safeMsg) { if (c == '"' || c == '\'' || c == '`') c = ' '; }
+
+    std::string script = "osascript -e 'display notification \"" + safeMsg +
+                         "\" with title \"J.A.R.V.I.S.\" subtitle \"" + safeTitle +
+                         "\" sound name \"Ping\"' >/dev/null 2>&1 &";
+    std::system(script.c_str());
+#endif
+}
+
+void AlertService::logAlert(const AlertLogRecord& record) {
+    try {
+        std::filesystem::create_directories("data");
+        std::ofstream out("data/alerts.log", std::ios::app);
+        if (out.is_open()) {
+            out << "[" << record.timestamp << "] "
+                << "[" << record.alertType << "] "
+                << "Task #" << record.taskId << " "
+                << "-> " << record.recipient << ": "
+                << record.status << " - "
+                << record.message << "\n";
+        }
+    } catch (...) {}
+}
+
+std::vector<AlertLogRecord> AlertService::loadAlertLogs() {
+    std::vector<AlertLogRecord> records;
+    std::ifstream in("data/alerts.log");
+    if (!in.is_open()) return records;
+
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        AlertLogRecord rec;
+        auto close1 = line.find(']');
+        if (close1 != std::string::npos && line.front() == '[') {
+            rec.timestamp = line.substr(1, close1 - 1);
+            auto open2 = line.find('[', close1);
+            auto close2 = line.find(']', open2);
+            if (open2 != std::string::npos && close2 != std::string::npos) {
+                rec.alertType = line.substr(open2 + 1, close2 - open2 - 1);
+                auto arrow = line.find("-> ", close2);
+                auto colon = line.find(": ", arrow != std::string::npos ? arrow : close2);
+                if (arrow != std::string::npos && colon != std::string::npos) {
+                    rec.recipient = line.substr(arrow + 3, colon - (arrow + 3));
+                    auto dash = line.find(" - ", colon);
+                    if (dash != std::string::npos) {
+                        rec.status = line.substr(colon + 2, dash - (colon + 2));
+                        rec.message = line.substr(dash + 3);
+                    } else {
+                        rec.status = line.substr(colon + 2);
+                    }
+                }
+            }
+        }
+        if (rec.timestamp.empty()) {
+            rec.timestamp = "Recent";
+            rec.message = line;
+            rec.status = "LOGGED";
+        }
+        records.push_back(rec);
+    }
+    return records;
+}
+
+struct UploadStatus {
+    size_t bytesRead = 0;
+    std::string payload;
+};
+
+static size_t payloadSource(char* ptr, size_t size, size_t nmemb, void* userp) {
+    UploadStatus* uploadCtx = static_cast<UploadStatus*>(userp);
+    size_t room = size * nmemb;
+    if (room < 1) return 0;
+
+    if (uploadCtx->bytesRead < uploadCtx->payload.size()) {
+        size_t len = uploadCtx->payload.size() - uploadCtx->bytesRead;
+        if (len > room) len = room;
+        std::memcpy(ptr, uploadCtx->payload.c_str() + uploadCtx->bytesRead, len);
+        uploadCtx->bytesRead += len;
+        return len;
+    }
+    return 0;
+}
+
+bool AlertService::sendEmailAlert(const EmailConfig& config, const DeadlineAlert& alert, std::string* errorOut) {
+    std::string nowStr = currentTimestamp();
+    std::string subj = "[JARVIS ALERT] " + alert.urgencyLevel + ": " + alert.taskTitle;
+    std::ostringstream emailBody;
+    emailBody << "From: jarvis-system@local.ai\r\n"
+              << "To: <" << config.recipientEmail << ">\r\n"
+              << "Subject: " << subj << "\r\n"
+              << "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+              << "Hello,\r\n\r\n"
+              << "This is an automated priority dispatch from the J.A.R.V.I.S. Decision Engine.\r\n\r\n"
+              << "TASK NOTICE:\r\n"
+              << "  Task ID   : #" << alert.taskId << "\r\n"
+              << "  Title     : " << alert.taskTitle << "\r\n"
+              << "  Urgency   : " << alert.urgencyLevel << "\r\n"
+              << "  Deadline  : " << alert.deadlineFormatted << " (" << alert.hoursLeft << " hours remaining)\r\n"
+              << "  Priority  : " << toString(alert.priority) << "\r\n\r\n"
+              << "RECOMMENDED ACTION:\r\n"
+              << "  Please review your Executive HUD to re-balance workloads and prevent burnout.\r\n\r\n"
+              << "--\r\n"
+              << "J.A.R.V.I.S. Cognitive Assistant & Burnout Prevention Engine\r\n";
+
+    // Trigger macOS native desktop notification
+    sendDesktopNotification("Deadline: " + alert.urgencyLevel,
+                            "#" + std::to_string(alert.taskId) + " \"" + alert.taskTitle + "\" (" + std::to_string(alert.hoursLeft) + "h remaining)");
+
+    if (config.simulationMode || config.smtpUser.empty()) {
+        AlertLogRecord rec;
+        rec.timestamp = nowStr;
+        rec.alertType = "EMAIL_ALERT";
+        rec.taskId = alert.taskId;
+        rec.recipient = config.recipientEmail;
+        rec.status = "DELIVERED (SIMULATED)";
+        rec.message = alert.urgencyLevel + " notification dispatched for \"" + alert.taskTitle + "\"";
+        logAlert(rec);
+
+        if (errorOut) {
+            *errorOut = "Email alert simulated & dispatched to " + config.recipientEmail + " + Desktop Notification!";
+        }
+        return true;
+    }
+
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        if (errorOut) *errorOut = "Failed to initialize libcurl";
+        return false;
+    }
+
+    UploadStatus uploadCtx;
+    uploadCtx.payload = emailBody.str();
+    uploadCtx.bytesRead = 0;
+
+    std::string url = "smtp://" + config.smtpServer + ":" + std::to_string(config.smtpPort);
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    if (!config.smtpUser.empty()) {
+        curl_easy_setopt(curl, CURLOPT_USERNAME, config.smtpUser.c_str());
+        curl_easy_setopt(curl, CURLOPT_PASSWORD, config.smtpPassword.c_str());
+    }
+    curl_easy_setopt(curl, CURLOPT_MAIL_FROM, "<jarvis-system@local.ai>");
+    struct curl_slist* recipients = nullptr;
+    recipients = curl_slist_append(recipients, config.recipientEmail.c_str());
+    curl_easy_setopt(curl, CURLOPT_MAIL_RCPT, recipients);
+    curl_easy_setopt(curl, CURLOPT_READFUNCTION, payloadSource);
+    curl_easy_setopt(curl, CURLOPT_READDATA, &uploadCtx);
+    curl_easy_setopt(curl, CURLOPT_UPLOAD, 1L);
+    curl_easy_setopt(curl, CURLOPT_USE_SSL, (long)CURLUSESSL_TRY);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
+
+    CURLcode res = curl_easy_perform(curl);
+    curl_slist_free_all(recipients);
+    curl_easy_cleanup(curl);
+
+    AlertLogRecord rec;
+    rec.timestamp = nowStr;
+    rec.alertType = "EMAIL_SMTP";
+    rec.taskId = alert.taskId;
+    rec.recipient = config.recipientEmail;
+
+    if (res == CURLE_OK) {
+        rec.status = "SENT_SMTP_OK";
+        rec.message = "Successfully transmitted via " + config.smtpServer;
+        logAlert(rec);
+        if (errorOut) *errorOut = "Email transmitted successfully to " + config.recipientEmail;
+        return true;
+    } else {
+        rec.status = "SMTP_FAILED";
+        rec.message = curl_easy_strerror(res);
+        logAlert(rec);
+        if (errorOut) *errorOut = std::string("SMTP delivery error: ") + curl_easy_strerror(res);
+        return false;
+    }
+}
+
+int AlertService::broadcastAllAlerts(const EmailConfig& config, const std::vector<DeadlineAlert>& alerts, std::string* statusOut) {
+    int sentCount = 0;
+    for (const auto& a : alerts) {
+        if (a.isOverdue || a.hoursLeft <= 72) {
+            std::string err;
+            if (sendEmailAlert(config, a, &err)) {
+                sentCount++;
+            }
+        }
+    }
+    if (statusOut) {
+        *statusOut = "Broadcast complete: " + std::to_string(sentCount) + " alerts dispatched to " + config.recipientEmail;
+    }
+    return sentCount;
+}
+
+// ============================================================================
 // SECTION 8: RAYLIB GRAPHICAL USER INTERFACE (JarvisGUI)
+// White Professional Enterprise Edition (Linear / Stripe / Tailwind Style)
 // ============================================================================
 
 namespace gui {
 
-const Color BG_DARK        = { 11, 15, 25, 255 };      // Main background
-const Color PANEL_BG       = { 18, 25, 40, 255 };      // Card surface
-const Color PANEL_BORDER   = { 32, 48, 76, 255 };      // Card stroke
-const Color ACCENT_CYAN    = { 0, 229, 255, 255 };     // Electric cyan
-const Color ACCENT_GREEN   = { 0, 230, 118, 255 };     // Vibrant Green
-const Color ACCENT_AMBER   = { 255, 179, 0, 255 };     // Amber Gold
-const Color ACCENT_RED     = { 255, 61, 0, 255 };      // Alert Red
-const Color TEXT_PRIMARY   = { 240, 246, 252, 255 };   // Crisp white
-const Color TEXT_MUTED     = { 136, 153, 175, 255 };   // Steel gray
-const Color HOVER_OVERLAY  = { 255, 255, 255, 18 };    // Subtle hover glow
+// Modern Professional Light Enterprise SaaS Palette
+const Color CANVAS_BG        = { 248, 250, 252, 255 }; // #F8FAFC Crisp light background
+const Color CARD_BG          = { 255, 255, 255, 255 }; // #FFFFFF Pure white card surface
+const Color CARD_BORDER      = { 226, 232, 240, 255 }; // #E2E8F0 Subtle clean divider
+const Color CARD_BORDER_HIGH = { 203, 213, 225, 255 }; // #CBD5E1 Prominent stroke
+const Color SUBPANEL_BG      = { 241, 245, 249, 255 }; // #F1F5F9 Nested container / input
+const Color HOVER_TINT       = { 235, 240, 248, 255 }; // Soft hover state
 
-void DrawCard(Rectangle rec, Color bg = PANEL_BG, Color border = PANEL_BORDER, float roundness = 0.04f) {
+// Typography Colors
+const Color TEXT_PRIMARY     = { 15, 23, 42, 255 };    // #0F172A Slate 900
+const Color TEXT_SECONDARY   = { 71, 85, 105, 255 };   // #475569 Slate 600
+const Color TEXT_MUTED       = { 148, 163, 184, 255 }; // #94A3B8 Slate 400
+const Color TEXT_WHITE       = { 255, 255, 255, 255 }; // Pure white text for buttons
+
+// Brand Accent Colors
+const Color BRAND_INDIGO     = { 79, 70, 229, 255 };   // #4F46E5 Royal Indigo
+const Color BRAND_INDIGO_BG  = { 238, 242, 255, 255 }; // #EEF2FF Soft Indigo Tint
+const Color BRAND_HOVER      = { 67, 56, 202, 255 };   // #4338CA Deep Indigo Hover
+
+// Semantic Colors
+const Color COLOR_GREEN      = { 16, 185, 129, 255 };  // #10B981 Emerald
+const Color COLOR_GREEN_BG   = { 236, 253, 245, 255 }; // #ECFDF5 Soft Emerald
+const Color COLOR_AMBER      = { 245, 158, 11, 255 };  // #F59E0B Amber
+const Color COLOR_AMBER_BG   = { 254, 243, 199, 255 }; // #FEF3C7 Soft Amber
+const Color COLOR_RED        = { 239, 68, 68, 255 };   // #EF4444 Crimson
+const Color COLOR_RED_BG     = { 254, 226, 226, 255 }; // #FEE2E2 Soft Crimson
+const Color COLOR_SKY        = { 14, 165, 233, 255 };  // #0EA5E9 Sky Blue
+const Color COLOR_SKY_BG     = { 240, 249, 255, 255 }; // #F0F9FF Soft Sky
+
+void DrawCard(Rectangle rec, Color bg = CARD_BG, Color border = CARD_BORDER, float roundness = 0.03f) {
     DrawRectangleRounded(rec, roundness, 8, bg);
-    DrawRectangleRoundedLinesEx(rec, roundness, 8, 1.5f, border);
+    DrawRectangleRoundedLinesEx(rec, roundness, 8, 1.2f, border);
 }
 
-bool DrawButton(Rectangle rec, const char* text, bool active, Color normalBg, Color textCol = TEXT_PRIMARY) {
+bool DrawButton(Rectangle rec, const char* text, bool active, Color normalBg, Color textCol = TEXT_PRIMARY, int fontSize = 13) {
     Vector2 mouse = GetMousePosition();
     bool hovered = CheckCollisionPointRec(mouse, rec);
-    Color bg = active ? ACCENT_CYAN : (hovered ? ColorAlpha(normalBg, 0.85f) : normalBg);
-    Color fg = active ? BG_DARK : textCol;
+    Color bg = active ? (hovered ? BRAND_HOVER : BRAND_INDIGO) : (hovered ? HOVER_TINT : normalBg);
+    Color fg = active ? TEXT_WHITE : textCol;
 
-    DrawRectangleRounded(rec, 0.15f, 6, bg);
-    DrawRectangleRoundedLinesEx(rec, 0.15f, 6, 1.2f, active ? ACCENT_CYAN : PANEL_BORDER);
-    if (hovered && !active) {
-        DrawRectangleRounded(rec, 0.15f, 6, HOVER_OVERLAY);
-    }
+    DrawRectangleRounded(rec, 0.16f, 6, bg);
+    DrawRectangleRoundedLinesEx(rec, 0.16f, 6, 1.0f, active ? BRAND_INDIGO : CARD_BORDER);
 
-    int textW = MeasureText(text, 14);
-    DrawText(text, static_cast<int>(rec.x + (rec.width - textW) / 2.0f), static_cast<int>(rec.y + (rec.height - 14) / 2.0f), 14, fg);
+    int textW = MeasureText(text, fontSize);
+    DrawText(text, static_cast<int>(rec.x + (rec.width - textW) / 2.0f), static_cast<int>(rec.y + (rec.height - fontSize) / 2.0f), fontSize, fg);
     return hovered && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
 }
 
-void DrawProgressBar(Rectangle rec, float percent, Color fill, const char* label = nullptr) {
-    DrawRectangleRounded(rec, 0.25f, 6, { 14, 20, 32, 255 });
-    DrawRectangleRoundedLinesEx(rec, 0.25f, 6, 1.0f, PANEL_BORDER);
+void DrawPill(Rectangle rec, const char* text, Color bg, Color fg, int fontSize = 11) {
+    DrawRectangleRounded(rec, 0.40f, 6, bg);
+    int textW = MeasureText(text, fontSize);
+    DrawText(text, static_cast<int>(rec.x + (rec.width - textW) / 2.0f), static_cast<int>(rec.y + (rec.height - fontSize) / 2.0f), fontSize, fg);
+}
+
+void DrawProgressBar(Rectangle rec, float percent, Color fill, Color bg = SUBPANEL_BG) {
+    DrawRectangleRounded(rec, 0.35f, 6, bg);
+    DrawRectangleRoundedLinesEx(rec, 0.35f, 6, 1.0f, CARD_BORDER);
 
     float p = std::clamp(percent, 0.0f, 100.0f);
     if (p > 0.0f) {
         Rectangle fillRec = { rec.x + 2, rec.y + 2, (rec.width - 4) * (p / 100.0f), rec.height - 4 };
-        DrawRectangleRounded(fillRec, 0.25f, 6, fill);
-    }
-
-    if (label) {
-        DrawText(label, static_cast<int>(rec.x + rec.width + 10), static_cast<int>(rec.y + 2), 14, TEXT_PRIMARY);
+        DrawRectangleRounded(fillRec, 0.35f, 6, fill);
     }
 }
 
 void DrawSlider(Rectangle rec, int& val, int minVal, int maxVal, const char* label, const char* suffix, Color fillCol) {
-    DrawText(label, static_cast<int>(rec.x), static_cast<int>(rec.y - 18), 13, TEXT_MUTED);
+    DrawText(label, static_cast<int>(rec.x), static_cast<int>(rec.y - 17), 12, TEXT_SECONDARY);
 
     std::string valStr = std::to_string(val) + suffix;
-    int valW = MeasureText(valStr.c_str(), 13);
-    DrawText(valStr.c_str(), static_cast<int>(rec.x + rec.width - valW), static_cast<int>(rec.y - 18), 13, fillCol);
+    int valW = MeasureText(valStr.c_str(), 12);
+    DrawText(valStr.c_str(), static_cast<int>(rec.x + rec.width - valW), static_cast<int>(rec.y - 17), 12, fillCol);
 
     Vector2 mouse = GetMousePosition();
     bool hovered = CheckCollisionPointRec(mouse, rec);
@@ -1608,8 +1898,23 @@ void DrawSlider(Rectangle rec, int& val, int minVal, int maxVal, const char* lab
     DrawProgressBar(rec, p, fillCol);
 
     float knobX = rec.x + (rec.width * (p / 100.0f));
-    DrawCircle(static_cast<int>(knobX), static_cast<int>(rec.y + rec.height / 2), 7.0f, TEXT_PRIMARY);
+    DrawCircle(static_cast<int>(knobX), static_cast<int>(rec.y + rec.height / 2), 7.0f, CARD_BG);
+    DrawCircleLines(static_cast<int>(knobX), static_cast<int>(rec.y + rec.height / 2), 7.0f, CARD_BORDER_HIGH);
     DrawCircle(static_cast<int>(knobX), static_cast<int>(rec.y + rec.height / 2), 4.0f, fillCol);
+}
+
+void DrawStatCard(Rectangle rec, const char* title, const char* valueStr, const char* subtitle, Color accentColor, const char* badgeText, Color badgeBg, Color badgeFg) {
+    DrawCard(rec, CARD_BG, CARD_BORDER);
+    DrawText(title, static_cast<int>(rec.x + 16), static_cast<int>(rec.y + 14), 11, TEXT_MUTED);
+
+    if (badgeText && std::strlen(badgeText) > 0) {
+        int bW = MeasureText(badgeText, 10) + 14;
+        Rectangle bRec = { rec.x + rec.width - bW - 14, rec.y + 12, static_cast<float>(bW), 20.0f };
+        DrawPill(bRec, badgeText, badgeBg, badgeFg, 10);
+    }
+
+    DrawText(valueStr, static_cast<int>(rec.x + 16), static_cast<int>(rec.y + 34), 22, TEXT_PRIMARY);
+    DrawText(subtitle, static_cast<int>(rec.x + 16), static_cast<int>(rec.y + 64), 11, accentColor);
 }
 
 } // namespace gui
@@ -1619,641 +1924,1029 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
     const int screenHeight = 820;
 
     SetConfigFlags(FLAG_MSAA_4X_HINT);
-    InitWindow(screenWidth, screenHeight, "J.A.R.V.I.S. - Decision & Burnout Prevention Engine");
+    InitWindow(screenWidth, screenHeight, "J.A.R.V.I.S. - Enterprise Decision & Alert System");
     SetTargetFPS(60);
-    SetExitKey(KEY_NULL); // Don't let ESC close window directly
+    SetExitKey(KEY_NULL);
 
-    int currentTab = std::clamp(initialTab, 0, 4); // 0: HUD, 1: Tasks, 2: Simulator, 3: Bottlenecks, 4: History
+    int currentTab = std::clamp(initialTab, 0, 5); // 0: HUD, 1: Tasks, 2: Deadlines & Alerts, 3: Simulator, 4: Bottlenecks, 5: Audit Log
     std::string statusNotice = "System operational. Engine synchronized with real-time state.";
     int frameCounter = 0;
+
+    // Email Configuration State
+    EmailConfig emailConfig;
+    emailConfig.recipientEmail = "aditya.kale@example.com";
+    emailConfig.simulationMode = true; // Safe enterprise simulation mode with desktop notifications
+
+    char emailInput[128] = "aditya.kale@example.com";
+    bool emailInputActive = false;
 
     // New task modal fields
     bool showAddModal = false;
     char titleInput[128] = "Prepare Final Project Demo";
-    int titleLen = static_cast<int>(std::strlen(titleInput));
     int newCatIdx = 0; // 0: Academic, 1: Personal, 2: Work, 3: Emergency
     int newPriIdx = 2; // 0: Low, 1: Med, 2: High
     int newDuration = 60;
+    int newDeadlineHours = 24;
     int newEnergyIdx = 2; // 0: Low, 1: Med, 2: High
-    bool newLaptopReq = true;
+    bool titleInputActive = false;
+
+    // Task table filter
+    int taskFilter = 0; // 0: All, 1: Pending, 2: Completed
 
     // Simulation states
     int simEnergy = 90;
-    int simTime = 120;
     int simDelayHours = 24;
+    int simSelectedTaskId = 1;
+    bool simActive = false;
+    Recommendation simRec;
+    double simBurnoutRisk = 0.0;
+    std::string simDescription = "Baseline state";
 
     while (!WindowShouldClose()) {
-        // Recalculate recommendation and audit reports live
+        TimePoint now = userState.currentTime();
         Recommendation rec = engine.evaluate(storage.tasks(), userState);
         WorkloadReport workload = engine.analyzeWorkload(storage.tasks(), userState);
         auto conflicts = engine.detectConflicts(storage.tasks(), userState);
+        auto deadlineAlerts = AlertService::checkDeadlines(storage.tasks(), now);
+
+        // Biometric burnout calculation
+        double burnoutRiskScore = std::clamp((userState.stress() * 0.6) + ((100 - userState.energy()) * 0.4), 0.0, 100.0);
+        std::string burnoutRiskLabel = burnoutRiskScore >= 70.0 ? "CRITICAL" : (burnoutRiskScore >= 40.0 ? "ELEVATED" : "LOW");
+
+        // Count urgency
+        int overdueCount = 0;
+        int criticalCount = 0;
+        int approachingCount = 0;
+        for (const auto& a : deadlineAlerts) {
+            if (a.isOverdue) overdueCount++;
+            else if (a.hoursLeft <= 24) criticalCount++;
+            else if (a.hoursLeft <= 72) approachingCount++;
+        }
+
+        // Handle keyboard input for active text fields
+        if (emailInputActive) {
+            int key = GetCharPressed();
+            while (key > 0) {
+                size_t len = std::strlen(emailInput);
+                if (len < sizeof(emailInput) - 1 && key >= 32 && key <= 126) {
+                    emailInput[len] = static_cast<char>(key);
+                    emailInput[len + 1] = '\0';
+                    emailConfig.recipientEmail = emailInput;
+                }
+                key = GetCharPressed();
+            }
+            if (IsKeyPressed(KEY_BACKSPACE)) {
+                size_t len = std::strlen(emailInput);
+                if (len > 0) {
+                    emailInput[len - 1] = '\0';
+                    emailConfig.recipientEmail = emailInput;
+                }
+            }
+            if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_ESCAPE)) {
+                emailInputActive = false;
+            }
+        }
+
+        if (titleInputActive) {
+            int key = GetCharPressed();
+            while (key > 0) {
+                size_t len = std::strlen(titleInput);
+                if (len < sizeof(titleInput) - 1 && key >= 32 && key <= 126) {
+                    titleInput[len] = static_cast<char>(key);
+                    titleInput[len + 1] = '\0';
+                }
+                key = GetCharPressed();
+            }
+            if (IsKeyPressed(KEY_BACKSPACE)) {
+                size_t len = std::strlen(titleInput);
+                if (len > 0) titleInput[len - 1] = '\0';
+            }
+            if (IsKeyPressed(KEY_ENTER) || IsKeyPressed(KEY_ESCAPE)) {
+                titleInputActive = false;
+            }
+        }
 
         BeginDrawing();
-        ClearBackground(gui::BG_DARK);
+        ClearBackground(gui::CANVAS_BG);
 
         // ====================================================================
-        // TOP NAVIGATION BAR
+        // TOP NAVIGATION BAR (White Light Theme)
         // ====================================================================
-        DrawRectangle(0, 0, screenWidth, 68, { 14, 20, 34, 255 });
-        DrawLine(0, 68, screenWidth, 68, gui::PANEL_BORDER);
+        DrawRectangle(0, 0, screenWidth, 60, gui::CARD_BG);
+        DrawLine(0, 60, screenWidth, 60, gui::CARD_BORDER);
 
-        // Logo & Branding
-        DrawText("J.A.R.V.I.S.", 24, 14, 24, gui::ACCENT_CYAN);
-        DrawText("DECISION INTELLIGENCE & BURNOUT SHIELD", 24, 42, 11, gui::TEXT_MUTED);
+        // Brand Logo & Subtitle
+        DrawText("J.A.R.V.I.S.", 22, 13, 22, gui::BRAND_INDIGO);
+        DrawText("ENTERPRISE DECISION PLATFORM", 22, 38, 9, gui::TEXT_MUTED);
 
-        // Navigation Tabs
-        const char* tabLabels[] = {
-            "DECISION HUD",
-            "TASK HUB",
-            "SIMULATOR",
-            "BOTTLENECKS",
-            "DECISION LOG"
+        // Navigation Tabs (6 Segmented Tabs)
+        const char* tabNames[] = {
+            "Executive HUD",
+            "Task Inventory",
+            "Deadlines & Alerts",
+            "What-If Simulator",
+            "Bottlenecks",
+            "Audit Trail"
         };
 
-        float tabStartX = 340.0f;
-        for (int i = 0; i < 5; ++i) {
-            Rectangle tabRec = { tabStartX + (i * 155.0f), 16.0f, 145.0f, 36.0f };
-            if (gui::DrawButton(tabRec, tabLabels[i], currentTab == i, { 20, 28, 46, 255 })) {
+        float navX = 260.0f;
+        for (int i = 0; i < 6; ++i) {
+            Rectangle tabR = { navX + (i * 148.0f), 14.0f, 140.0f, 32.0f };
+            if (gui::DrawButton(tabR, tabNames[i], currentTab == i, gui::CARD_BG, gui::TEXT_SECONDARY, 12)) {
                 currentTab = i;
+            }
+            // Add red alert indicator badge to tab 2 if critical tasks exist
+            if (i == 2 && (overdueCount > 0 || criticalCount > 0)) {
+                Rectangle badgeR = { tabR.x + tabR.width - 24, tabR.y + 6, 18.0f, 18.0f };
+                gui::DrawPill(badgeR, "!", gui::COLOR_RED, gui::TEXT_WHITE, 10);
+            }
+        }
+
+        // Live status pill on top right
+        Rectangle liveRec = { screenWidth - 110.0f, 18.0f, 90.0f, 24.0f };
+        gui::DrawPill(liveRec, "ONLINE", gui::COLOR_GREEN_BG, gui::COLOR_GREEN, 11);
+        DrawCircle(screenWidth - 98, 30, 4.0f, gui::COLOR_GREEN);
+
+        // ====================================================================
+        // DEADLINE ALERT RIBBON (Below Top Navbar)
+        // ====================================================================
+        Rectangle ribbonRec = { 0, 60.0f, static_cast<float>(screenWidth), 34.0f };
+        if (overdueCount > 0 || criticalCount > 0) {
+            DrawRectangleRec(ribbonRec, gui::COLOR_RED_BG);
+            DrawLine(0, 94, screenWidth, 94, gui::COLOR_RED);
+
+            std::string alertText = "[!] DEADLINE ALERT: " + std::to_string(overdueCount + criticalCount) +
+                                    " task(s) require immediate action before deadline expiration!";
+            DrawText(alertText.c_str(), 24, 70, 12, gui::COLOR_RED);
+
+            Rectangle bcastBtn = { screenWidth - 230.0f, 64.0f, 210.0f, 26.0f };
+            if (gui::DrawButton(bcastBtn, "Broadcast Email & Desktop Alerts", false, gui::COLOR_RED, gui::TEXT_WHITE, 11)) {
+                std::string res;
+                AlertService::broadcastAllAlerts(emailConfig, deadlineAlerts, &res);
+                statusNotice = res;
+            }
+        } else {
+            DrawRectangleRec(ribbonRec, gui::COLOR_GREEN_BG);
+            DrawLine(0, 94, screenWidth, 94, gui::COLOR_GREEN);
+
+            DrawText("[OK] Workload stable. No critical task expirations within the next 24 hours.", 24, 70, 12, gui::COLOR_GREEN);
+
+            Rectangle testBtn = { screenWidth - 180.0f, 64.0f, 160.0f, 26.0f };
+            if (gui::DrawButton(testBtn, "Send Test Email Alert", false, gui::COLOR_GREEN, gui::TEXT_WHITE, 11)) {
+                DeadlineAlert testAlert;
+                testAlert.taskId = 999;
+                testAlert.taskTitle = "Quarterly System Review";
+                testAlert.priority = Priority::HIGH;
+                testAlert.hoursLeft = 8;
+                testAlert.deadlineFormatted = "Today at 18:00";
+                testAlert.urgencyLevel = "TEST NOTIFICATION";
+                std::string res;
+                AlertService::sendEmailAlert(emailConfig, testAlert, &res);
+                statusNotice = res;
             }
         }
 
         // ====================================================================
-        // LEFT SIDEBAR: BIOMETRICS & LIVE HARDWARE STATE CONTROLS
+        // LEFT SIDEBAR: BIOMETRIC & OPERATIONAL STATE CONTROLS
         // ====================================================================
-        Rectangle sideRec = { 20.0f, 82.0f, 320.0f, 720.0f };
+        Rectangle sideRec = { 18.0f, 106.0f, 290.0f, 680.0f };
         gui::DrawCard(sideRec);
 
-        DrawText("PERSONAL OPERATIONAL STATE", 38, 100, 14, gui::ACCENT_CYAN);
-        DrawLine(38, 122, 320, 122, gui::PANEL_BORDER);
+        DrawText("BIOMETRICS & CONTROLS", 34, 122, 13, gui::BRAND_INDIGO);
+        DrawText("Live stamina & operational telemetry", 34, 138, 10, gui::TEXT_MUTED);
+        DrawLine(34, 154, 290, 154, gui::CARD_BORDER);
 
         int curEnergy = userState.energy();
         int curStress = userState.stress();
         int curTime = userState.availableTime();
         int curBattery = userState.batteryPercent();
 
-        // Sliders
-        Rectangle s1 = { 40.0f, 155.0f, 260.0f, 10.0f };
-        gui::DrawSlider(s1, curEnergy, 0, 100, "Energy Stamina", "%", curEnergy >= 65 ? gui::ACCENT_GREEN : (curEnergy >= 35 ? gui::ACCENT_AMBER : gui::ACCENT_RED));
+        // Stamina slider
+        Rectangle s1 = { 36.0f, 180.0f, 250.0f, 8.0f };
+        Color energyColor = curEnergy >= 65 ? gui::COLOR_GREEN : (curEnergy >= 35 ? gui::COLOR_AMBER : gui::COLOR_RED);
+        gui::DrawSlider(s1, curEnergy, 0, 100, "Energy Stamina", "%", energyColor);
         userState.setEnergy(curEnergy);
 
-        Rectangle s2 = { 40.0f, 205.0f, 260.0f, 10.0f };
-        gui::DrawSlider(s2, curStress, 0, 100, "Cognitive Stress Level", "%", curStress <= 35 ? gui::ACCENT_GREEN : (curStress <= 65 ? gui::ACCENT_AMBER : gui::ACCENT_RED));
+        // Stress slider
+        Rectangle s2 = { 36.0f, 226.0f, 250.0f, 8.0f };
+        Color stressColor = curStress <= 35 ? gui::COLOR_GREEN : (curStress <= 65 ? gui::COLOR_AMBER : gui::COLOR_RED);
+        gui::DrawSlider(s2, curStress, 0, 100, "Cognitive Stress", "%", stressColor);
         userState.setStress(curStress);
 
-        Rectangle s3 = { 40.0f, 255.0f, 260.0f, 10.0f };
-        gui::DrawSlider(s3, curTime, 15, 300, "Available Focus Time", "m", gui::ACCENT_CYAN);
+        // Time slider
+        Rectangle s3 = { 36.0f, 272.0f, 250.0f, 8.0f };
+        gui::DrawSlider(s3, curTime, 15, 480, "Available Focus Window", " min", gui::BRAND_INDIGO);
         userState.setAvailableTime(curTime);
 
-        Rectangle s4 = { 40.0f, 305.0f, 260.0f, 10.0f };
-        gui::DrawSlider(s4, curBattery, 0, 100, "Laptop / Hardware Battery", "%", curBattery >= 25 ? gui::ACCENT_GREEN : gui::ACCENT_RED);
+        // Battery slider
+        Rectangle s4 = { 36.0f, 318.0f, 250.0f, 8.0f };
+        Color batteryColor = curBattery >= 30 ? gui::COLOR_GREEN : gui::COLOR_RED;
+        gui::DrawSlider(s4, curBattery, 0, 100, "Device Battery", "%", batteryColor);
         userState.setBatteryPercent(curBattery);
 
-        // Empathy AI Guidance Box
-        Rectangle empathyRec = { 35.0f, 345.0f, 280.0f, 130.0f };
-        gui::DrawCard(empathyRec, { 14, 22, 36, 255 }, gui::PANEL_BORDER, 0.06f);
-        DrawText("JARVIS EMPATHY MONITOR", 48, 357, 12, gui::ACCENT_AMBER);
-
-        std::string adviceStr;
-        if (curEnergy >= 70 && curStress <= 35) {
-            adviceStr = "High cognitive energy & low stress.\nOptimal peak focus window.\nTackle challenging academic goals.";
-        } else if (curEnergy <= 35 && curStress >= 60) {
-            adviceStr = "High stress & low energy detected.\nRisk of fatigue and burnout.\nPacing with lightweight items.";
-        } else if (curEnergy <= 35) {
-            adviceStr = "Energy is depleted.\nPrioritizing low-stamina wins\nand restorative rest.";
-        } else if (curStress >= 60) {
-            adviceStr = "Stress is elevated.\nTake a breath—execute one small\nfocused item at a time.";
-        } else {
-            adviceStr = "Balanced mental stamina.\nMaintain steady momentum.";
-        }
-        DrawText(adviceStr.c_str(), 48, 380, 12, gui::TEXT_PRIMARY);
-
-        // Capacity & Workload Gauge Card
-        Rectangle workRec = { 35.0f, 490.0f, 280.0f, 140.0f };
-        gui::DrawCard(workRec, { 14, 22, 36, 255 }, gui::PANEL_BORDER, 0.06f);
-        DrawText("COGNITIVE CAPACITY AUDIT", 48, 502, 12, gui::ACCENT_CYAN);
-
-        double capUtil = (userState.availableTime() > 0)
-            ? (static_cast<double>(workload.totalPendingMinutes) / userState.availableTime()) * 100.0
-            : 100.0;
-        Color capColor = (capUtil > 130.0) ? gui::ACCENT_RED : (capUtil > 80.0 ? gui::ACCENT_AMBER : gui::ACCENT_GREEN);
-
-        std::string capStr = "Utilization: " + std::to_string(static_cast<int>(capUtil)) + "% [" + toString(workload.status) + "]";
-        DrawText(capStr.c_str(), 48, 524, 13, capColor);
-
-        Rectangle capBar = { 48.0f, 546.0f, 254.0f, 10.0f };
-        gui::DrawProgressBar(capBar, static_cast<float>(capUtil), capColor);
-
-        std::string pendStr = "Pending: " + std::to_string(workload.totalPendingMinutes) + "m / Free: " + std::to_string(userState.availableTime()) + "m";
-        DrawText(pendStr.c_str(), 48, 566, 12, gui::TEXT_MUTED);
-
-        if (!conflicts.empty()) {
-            std::string cAlert = "[!] " + std::to_string(conflicts.size()) + " Active Schedule Conflict(s)";
-            DrawText(cAlert.c_str(), 48, 592, 12, gui::ACCENT_RED);
-        } else {
-            DrawText("[OK] Prerequisites Satisfied", 48, 592, 12, gui::ACCENT_GREEN);
+        // Biometric Quick Actions
+        DrawText("QUICK STAMINA ADJUST", 36, 360, 11, gui::TEXT_MUTED);
+        Rectangle b1 = { 36.0f, 378.0f, 120.0f, 28.0f };
+        if (gui::DrawButton(b1, "+15m Coffee Break", false, gui::SUBPANEL_BG, gui::TEXT_PRIMARY, 10)) {
+            userState.setEnergy(std::min(100, userState.energy() + 15));
+            userState.setStress(std::max(0, userState.stress() - 10));
+            statusNotice = "Logged 15m break. Stamina replenished (+15%).";
         }
 
-        // Reset to Default button
-        Rectangle resetBtn = { 45.0f, 650.0f, 260.0f, 34.0f };
-        if (gui::DrawButton(resetBtn, "Reset State to Defaults", false, { 25, 36, 56, 255 })) {
-            userState.setEnergy(80);
-            userState.setStress(20);
+        Rectangle b2 = { 166.0f, 378.0f, 120.0f, 28.0f };
+        if (gui::DrawButton(b2, "+Deep Work Session", false, gui::SUBPANEL_BG, gui::TEXT_PRIMARY, 10)) {
+            userState.setEnergy(std::max(10, userState.energy() - 15));
+            userState.setStress(std::min(100, userState.stress() + 10));
+            statusNotice = "Logged deep focus session (energy depleted, stress elevated).";
+        }
+
+        Rectangle b3 = { 36.0f, 412.0f, 250.0f, 26.0f };
+        if (gui::DrawButton(b3, "Reset Biometrics to Optimal", false, gui::SUBPANEL_BG, gui::TEXT_SECONDARY, 11)) {
+            userState.setEnergy(85);
+            userState.setStress(15);
             userState.setAvailableTime(120);
             userState.setBatteryPercent(95);
-            statusNotice = "Personal state reset to default optimal configuration.";
+            statusNotice = "Biometrics restored to optimal baseline.";
         }
 
-        // Live status bar on bottom of sidebar
-        DrawText(statusNotice.c_str(), 35, 760, 11, gui::TEXT_MUTED);
+        // Burnout Risk Card (Nested inside sidebar)
+        Rectangle burnRec = { 30.0f, 460.0f, 264.0f, 200.0f };
+        Color burnBg = burnoutRiskScore >= 70.0 ? gui::COLOR_RED_BG : (burnoutRiskScore >= 40.0 ? gui::COLOR_AMBER_BG : gui::COLOR_GREEN_BG);
+        Color burnFg = burnoutRiskScore >= 70.0 ? gui::COLOR_RED : (burnoutRiskScore >= 40.0 ? gui::COLOR_AMBER : gui::COLOR_GREEN);
+        gui::DrawCard(burnRec, burnBg, burnFg);
+
+        DrawText("BURNOUT PREVENTION MONITOR", 42, 474, 11, burnFg);
+        std::ostringstream bss;
+        bss << std::fixed << std::setprecision(1) << burnoutRiskScore << "%";
+        DrawText(bss.str().c_str(), 42, 492, 26, gui::TEXT_PRIMARY);
+
+        Rectangle burnBadge = { 180.0f, 496.0f, 100.0f, 22.0f };
+        gui::DrawPill(burnBadge, burnoutRiskLabel.c_str(), burnFg, gui::TEXT_WHITE, 10);
+
+        Rectangle bProg = { 42.0f, 528.0f, 240.0f, 6.0f };
+        gui::DrawProgressBar(bProg, static_cast<float>(burnoutRiskScore), burnFg, gui::CARD_BG);
+
+        DrawText("Advisory Recommendation:", 42, 544, 10, gui::TEXT_MUTED);
+        std::string advice = burnoutRiskScore >= 70.0 ? "High strain detected! Schedule a break immediately."
+                           : (burnoutRiskScore >= 40.0 ? "Moderate strain. Avoid consecutive high-cognitive tasks."
+                           : "Energy optimal. Excellent window for complex tasks.");
+        DrawText(advice.c_str(), 42, 560, 10, gui::TEXT_SECONDARY);
 
         // ====================================================================
-        // MAIN DISPLAY AREA (SWITCHED BY TAB)
+        // MAIN CONTENT AREA (Tabbed)
         // ====================================================================
-        float mainX = 358.0f;
-        float mainY = 82.0f;
-        float mainW = 902.0f;
-        float mainH = 720.0f;
+        float mainX = 320.0f;
+        float mainY = 106.0f;
+        float mainW = static_cast<float>(screenWidth) - mainX - 18.0f;
+        float mainH = 680.0f;
 
         if (currentTab == 0) {
             // ----------------------------------------------------------------
-            // TAB 0: ⚡ DECISION HUD & RECOMMENDATION
+            // TAB 0: EXECUTIVE HUD
             // ----------------------------------------------------------------
-            Rectangle heroRec = { mainX, mainY, mainW, 350.0f };
-            gui::DrawCard(heroRec, gui::PANEL_BG, gui::ACCENT_CYAN, 0.04f);
+            // 4 KPI Stat Cards
+            float cardW = (mainW - 36.0f) / 4.0f;
+            float statH = 92.0f;
 
-            DrawText("#1 JARVIS OPTIMAL ACTION RECOMMENDATION", static_cast<int>(mainX + 24), static_cast<int>(mainY + 20), 13, gui::ACCENT_CYAN);
+            std::string burnStr = std::to_string(static_cast<int>(burnoutRiskScore)) + "%";
+            gui::DrawStatCard({ mainX, mainY, cardW, statH }, "BURNOUT RISK", burnStr.c_str(),
+                              burnoutRiskLabel == "LOW" ? "Optimal Zone" : "Take Precautions",
+                              burnoutRiskLabel == "LOW" ? gui::COLOR_GREEN : gui::COLOR_RED,
+                              burnoutRiskLabel.c_str(),
+                              burnoutRiskLabel == "LOW" ? gui::COLOR_GREEN_BG : gui::COLOR_RED_BG,
+                              burnoutRiskLabel == "LOW" ? gui::COLOR_GREEN : gui::COLOR_RED);
 
-            if (rec.hasRecommendation) {
-                const auto& top = rec.topTask;
+            std::string pendStr = std::to_string(workload.totalPendingMinutes / 60) + "h " + std::to_string(workload.totalPendingMinutes % 60) + "m";
+            std::string availSub = std::to_string(workload.availableMinutes) + "m available";
+            gui::DrawStatCard({ mainX + cardW + 12.0f, mainY, cardW, statH }, "ACTIVE WORKLOAD", pendStr.c_str(),
+                              availSub.c_str(),
+                              gui::BRAND_INDIGO, toString(workload.status).c_str(), gui::BRAND_INDIGO_BG, gui::BRAND_INDIGO);
 
-                // Task title
-                std::string tTitle = "#" + std::to_string(top.task->id()) + "  " + top.task->title();
-                DrawText(tTitle.c_str(), static_cast<int>(mainX + 24), static_cast<int>(mainY + 45), 22, gui::TEXT_PRIMARY);
+            std::string urgStr = std::to_string(overdueCount + criticalCount);
+            gui::DrawStatCard({ mainX + (cardW + 12.0f) * 2, mainY, cardW, statH }, "URGENT DEADLINES", urgStr.c_str(),
+                              criticalCount > 0 ? "Due within 24h" : "No urgent deadlines",
+                              criticalCount > 0 ? gui::COLOR_RED : gui::COLOR_GREEN,
+                              criticalCount > 0 ? "ACTION REQ" : "SAFE",
+                              criticalCount > 0 ? gui::COLOR_RED_BG : gui::COLOR_GREEN_BG,
+                              criticalCount > 0 ? gui::COLOR_RED : gui::COLOR_GREEN);
 
-                // Meta Badges
-                float badgeX = mainX + 24;
-                float badgeY = mainY + 82;
+            double topScoreVal = rec.topTask.task ? rec.topTask.score : 0.0;
+            std::ostringstream scoreSs;
+            scoreSs << std::fixed << std::setprecision(1) << topScoreVal;
+            gui::DrawStatCard({ mainX + (cardW + 12.0f) * 3, mainY, cardW, statH }, "DECISION SCORE", scoreSs.str().c_str(),
+                              "Evaluated across rules", gui::COLOR_GREEN, "ALIGNED", gui::COLOR_GREEN_BG, gui::COLOR_GREEN);
 
-                auto drawChip = [&](const char* text, Color bg, Color fg) {
-                    int w = MeasureText(text, 12) + 16;
-                    Rectangle chip = { badgeX, badgeY, static_cast<float>(w), 24.0f };
-                    DrawRectangleRounded(chip, 0.4f, 4, bg);
-                    DrawText(text, static_cast<int>(badgeX + 8), static_cast<int>(badgeY + 5), 12, fg);
-                    badgeX += w + 8;
-                };
+            // Primary Recommendation Showcase Card
+            Rectangle heroRec = { mainX, mainY + statH + 14.0f, mainW, 310.0f };
+            gui::DrawCard(heroRec);
 
-                drawChip(toString(top.task->category()).c_str(), { 20, 45, 80, 255 }, gui::ACCENT_CYAN);
-                drawChip((toString(top.task->priority()) + " PRIORITY").c_str(), top.task->priority() == Priority::HIGH ? Color{ 80, 20, 20, 255 } : Color{ 60, 50, 20, 255 }, top.task->priority() == Priority::HIGH ? gui::ACCENT_RED : gui::ACCENT_AMBER);
-                drawChip((std::to_string(top.task->duration()) + " MINUTES").c_str(), { 30, 40, 55, 255 }, gui::TEXT_PRIMARY);
-                drawChip((toString(top.task->energyRequired()) + " ENERGY").c_str(), { 20, 60, 40, 255 }, gui::ACCENT_GREEN);
-                drawChip(("RISK: " + toString(top.risk)).c_str(), { 60, 30, 20, 255 }, gui::ACCENT_AMBER);
+            DrawText("RECOMMENDED NEXT ACTION", static_cast<int>(mainX + 24), static_cast<int>(heroRec.y + 18), 12, gui::BRAND_INDIGO);
 
-                // Score dial / circle
-                Rectangle scoreBox = { mainX + mainW - 170.0f, mainY + 30.0f, 140.0f, 100.0f };
-                gui::DrawCard(scoreBox, { 14, 22, 38, 255 }, gui::ACCENT_CYAN, 0.08f);
-                DrawText("DECISION SCORE", static_cast<int>(scoreBox.x + 16), static_cast<int>(scoreBox.y + 16), 11, gui::TEXT_MUTED);
+            if (rec.hasRecommendation && rec.topTask.task) {
+                const Task* t = rec.topTask.task;
+                std::string titleStr = "#" + std::to_string(t->id()) + "  " + t->title();
+                DrawText(titleStr.c_str(), static_cast<int>(mainX + 24), static_cast<int>(heroRec.y + 38), 20, gui::TEXT_PRIMARY);
 
-                std::ostringstream scStream;
-                scStream << std::fixed << std::setprecision(1) << top.score;
-                std::string scStr = scStream.str();
-                DrawText(scStr.c_str(), static_cast<int>(scoreBox.x + 22), static_cast<int>(scoreBox.y + 36), 34, gui::ACCENT_CYAN);
-                DrawText("/ 100.0", static_cast<int>(scoreBox.x + 85), static_cast<int>(scoreBox.y + 54), 13, gui::TEXT_MUTED);
+                // Pills: Category, Priority, Duration, Energy
+                float pillX = mainX + 24.0f;
+                float pillY = heroRec.y + 68.0f;
 
-                // Rationale Box
-                Rectangle ratRec = { mainX + 24, mainY + 120.0f, mainW - 48.0f, 60.0f };
-                gui::DrawCard(ratRec, { 14, 20, 32, 255 }, gui::PANEL_BORDER, 0.06f);
-                DrawText("WHY JARVIS PICKED THIS:", static_cast<int>(ratRec.x + 14), static_cast<int>(ratRec.y + 12), 11, gui::ACCENT_AMBER);
-                DrawText(rec.reasoning.c_str(), static_cast<int>(ratRec.x + 14), static_cast<int>(ratRec.y + 30), 14, gui::TEXT_PRIMARY);
+                Rectangle p1 = { pillX, pillY, 95.0f, 22.0f };
+                gui::DrawPill(p1, toString(t->category()).c_str(), gui::SUBPANEL_BG, gui::TEXT_SECONDARY, 10);
+
+                Rectangle p2 = { pillX + 105.0f, pillY, 90.0f, 22.0f };
+                Color priColor = t->priority() == Priority::HIGH ? gui::COLOR_RED : (t->priority() == Priority::MEDIUM ? gui::COLOR_AMBER : gui::TEXT_MUTED);
+                Color priBg = t->priority() == Priority::HIGH ? gui::COLOR_RED_BG : (t->priority() == Priority::MEDIUM ? gui::COLOR_AMBER_BG : gui::SUBPANEL_BG);
+                gui::DrawPill(p2, toString(t->priority()).c_str(), priBg, priColor, 10);
+
+                Rectangle p3 = { pillX + 205.0f, pillY, 80.0f, 22.0f };
+                std::string durStr = std::to_string(t->duration()) + " min";
+                gui::DrawPill(p3, durStr.c_str(), gui::SUBPANEL_BG, gui::TEXT_SECONDARY, 10);
+
+                Rectangle p4 = { pillX + 295.0f, pillY, 95.0f, 22.0f };
+                gui::DrawPill(p4, ("Energy: " + toString(t->energyRequired())).c_str(), gui::BRAND_INDIGO_BG, gui::BRAND_INDIGO, 10);
+
+                if (t->deadline().has_value()) {
+                    auto hours = std::chrono::duration_cast<std::chrono::hours>(*t->deadline() - now).count();
+                    Rectangle p5 = { pillX + 400.0f, pillY, 130.0f, 22.0f };
+                    std::string dlBadge = std::to_string(hours) + "h until deadline";
+                    gui::DrawPill(p5, dlBadge.c_str(), hours <= 24 ? gui::COLOR_RED_BG : gui::COLOR_GREEN_BG, hours <= 24 ? gui::COLOR_RED : gui::COLOR_GREEN, 10);
+                }
+
+                // Dynamic Score Bar
+                DrawText("Engine Alignment Score:", static_cast<int>(mainX + 24), static_cast<int>(heroRec.y + 106), 11, gui::TEXT_MUTED);
+                std::string scLabel = scoreSs.str() + " / 100";
+                DrawText(scLabel.c_str(), static_cast<int>(mainX + 170), static_cast<int>(heroRec.y + 106), 12, gui::COLOR_GREEN);
+
+                Rectangle scoreBar = { mainX + 24.0f, heroRec.y + 124.0f, mainW - 48.0f, 8.0f };
+                gui::DrawProgressBar(scoreBar, static_cast<float>(topScoreVal), gui::COLOR_GREEN);
+
+                // Multi-Criteria Rule Contributions
+                float chipX = mainX + 24.0f;
+                float chipY = heroRec.y + 142.0f;
+                float chipW = (mainW - 72.0f) / 4.0f;
+
+                for (size_t ri = 0; ri < rec.topTask.breakdown.size() && ri < 4; ++ri) {
+                    const auto& [ruleName, scoreVal] = rec.topTask.breakdown[ri];
+                    Rectangle chipR = { chipX + ri * (chipW + 8.0f), chipY, chipW, 46.0f };
+                    gui::DrawCard(chipR, gui::SUBPANEL_BG, gui::CARD_BORDER);
+
+                    DrawText(ruleName.c_str(), static_cast<int>(chipR.x + 10), static_cast<int>(chipR.y + 8), 10, gui::TEXT_MUTED);
+                    std::string sVal = std::to_string(static_cast<int>(scoreVal)) + " pts";
+                    DrawText(sVal.c_str(), static_cast<int>(chipR.x + 10), static_cast<int>(chipR.y + 24), 13, gui::TEXT_PRIMARY);
+                }
+
+                // Explanation Box
+                Rectangle expR = { mainX + 24.0f, heroRec.y + 198.0f, mainW - 48.0f, 44.0f };
+                gui::DrawCard(expR, gui::SUBPANEL_BG, gui::CARD_BORDER);
+                DrawText("Reasoning: ", static_cast<int>(expR.x + 12), static_cast<int>(expR.y + 8), 11, gui::BRAND_INDIGO);
+                DrawText(rec.reasoning.c_str(), static_cast<int>(expR.x + 85), static_cast<int>(expR.y + 8), 11, gui::TEXT_SECONDARY);
 
                 // Action Buttons
-                Rectangle act1 = { mainX + 24, mainY + 195.0f, 220.0f, 38.0f };
-                if (gui::DrawButton(act1, "[V] Mark Completed Now", false, gui::ACCENT_GREEN, gui::BG_DARK)) {
-                    storage.toggleComplete(top.task->id());
-                    statusNotice = "Task #" + std::to_string(top.task->id()) + " completed! JARVIS recalculated next priority.";
-                }
-
-                Rectangle act2 = { mainX + 260, mainY + 195.0f, 220.0f, 38.0f };
-                if (gui::DrawButton(act2, "Log Decision to History", false, { 30, 45, 70, 255 })) {
-                    HistoryRecord hr;
-                    std::time_t t = std::chrono::system_clock::to_time_t(userState.currentTime());
-                    std::tm tmv{};
-#if defined(_WIN32)
-                    localtime_s(&tmv, &t);
-#else
-                    localtime_r(&t, &tmv);
-#endif
-                    std::ostringstream oss;
-                    oss << std::put_time(&tmv, "%Y-%m-%d %H:%M");
-                    hr.timestamp = oss.str();
-                    hr.taskId = top.task->id();
-                    hr.title = top.task->title();
-                    hr.score = top.score;
-                    hr.risk = toString(top.risk);
-                    storage.appendHistory(hr);
-                    statusNotice = "Decision record logged to history audit file.";
-                }
-
-                if (!top.warnings.empty()) {
-                    Rectangle warnRec = { mainX + 24, mainY + 250.0f, mainW - 48.0f, 75.0f };
-                    gui::DrawCard(warnRec, { 35, 25, 20, 255 }, gui::ACCENT_AMBER, 0.05f);
-                    DrawText("[!] ATTENTION FACTOR WARNINGS:", static_cast<int>(warnRec.x + 14), static_cast<int>(warnRec.y + 10), 12, gui::ACCENT_AMBER);
-                    int wy = static_cast<int>(warnRec.y + 28);
-                    for (const auto& w : top.warnings) {
-                        DrawText(("- " + w).c_str(), static_cast<int>(warnRec.x + 14), wy, 12, gui::TEXT_PRIMARY);
-                        wy += 18;
+                Rectangle actComplete = { mainX + 24.0f, heroRec.y + 254.0f, 220.0f, 36.0f };
+                if (gui::DrawButton(actComplete, "Mark Complete & Log", false, gui::BRAND_INDIGO, gui::TEXT_WHITE, 12)) {
+                    Task* mutTask = storage.findByIdMutable(t->id());
+                    if (mutTask) {
+                        mutTask->markCompleted();
+                        storage.appendHistory({ currentTimestamp(), t->id(), t->title(), topScoreVal, burnoutRiskLabel });
+                        storage.save();
+                        statusNotice = "Completed Task #" + std::to_string(t->id()) + " and updated audit history.";
                     }
                 }
-            } else {
-                DrawText(rec.reasoning.c_str(), static_cast<int>(mainX + 24), static_cast<int>(mainY + 60), 16, gui::ACCENT_AMBER);
-            }
 
-            // Lower Section: Factor Breakdown & Alternatives
-            float lowerY = mainY + 368.0f;
-            float lowerH = mainH - 368.0f;
-
-            // Factor Breakdown Panel
-            Rectangle factorRec = { mainX, lowerY, 490.0f, lowerH };
-            gui::DrawCard(factorRec);
-            DrawText("6-FACTOR WEIGHTED EVALUATION MATRIX", static_cast<int>(factorRec.x + 20), static_cast<int>(factorRec.y + 18), 13, gui::ACCENT_CYAN);
-            DrawLine(factorRec.x + 20, factorRec.y + 38, factorRec.x + 470, factorRec.y + 38, gui::PANEL_BORDER);
-
-            if (rec.hasRecommendation) {
-                float fy = factorRec.y + 55.0f;
-                for (const auto& [factor, score] : rec.topTask.breakdown) {
-                    DrawText(factor.c_str(), static_cast<int>(factorRec.x + 20), static_cast<int>(fy), 13, gui::TEXT_PRIMARY);
-
-                    std::string scTxt = std::to_string(static_cast<int>(score)) + "/100";
-                    DrawText(scTxt.c_str(), static_cast<int>(factorRec.x + 200), static_cast<int>(fy), 13, gui::ACCENT_CYAN);
-
-                    Rectangle barRec = { factorRec.x + 260.0f, fy + 2.0f, 200.0f, 10.0f };
-                    Color barCol = (score >= 80.0) ? gui::ACCENT_GREEN : (score >= 50.0 ? gui::ACCENT_AMBER : gui::ACCENT_RED);
-                    gui::DrawProgressBar(barRec, static_cast<float>(score), barCol);
-
-                    fy += 38.0f;
+                Rectangle actEmail = { mainX + 254.0f, heroRec.y + 254.0f, 220.0f, 36.0f };
+                if (gui::DrawButton(actEmail, "Send Deadline Email Alert", false, gui::SUBPANEL_BG, gui::BRAND_INDIGO, 12)) {
+                    DeadlineAlert da;
+                    da.taskId = t->id();
+                    da.taskTitle = t->title();
+                    da.priority = t->priority();
+                    da.hoursLeft = t->deadline().has_value() ? static_cast<int>(std::chrono::duration_cast<std::chrono::hours>(*t->deadline() - now).count()) : 24;
+                    da.deadlineFormatted = t->deadline().has_value() ? formatDateTime(*t->deadline()) : "Upcoming";
+                    da.urgencyLevel = da.hoursLeft <= 24 ? "CRITICAL" : "NORMAL";
+                    std::string err;
+                    AlertService::sendEmailAlert(emailConfig, da, &err);
+                    statusNotice = err;
                 }
+            } else {
+                DrawText("All tasks completed! Your schedule is clear. Great work!", static_cast<int>(mainX + 24), static_cast<int>(heroRec.y + 60), 16, gui::COLOR_GREEN);
             }
 
-            // Runner-Up Alternatives Panel
-            Rectangle altRec = { mainX + 508.0f, lowerY, mainW - 508.0f, lowerH };
-            gui::DrawCard(altRec);
-            DrawText("ALTERNATIVE CANDIDATES (RUNNER-UPS)", static_cast<int>(altRec.x + 20), static_cast<int>(altRec.y + 18), 13, gui::ACCENT_AMBER);
-            DrawLine(altRec.x + 20, altRec.y + 38, altRec.x + altRec.width - 20, altRec.y + 38, gui::PANEL_BORDER);
+            // Priority Queue Preview Table (Bottom Half)
+            Rectangle queueRec = { mainX, heroRec.y + heroRec.height + 14.0f, mainW, mainH - (statH + heroRec.height + 42.0f) };
+            gui::DrawCard(queueRec);
 
-            if (rec.alternatives.empty()) {
-                DrawText("No alternative candidates available.", static_cast<int>(altRec.x + 20), static_cast<int>(altRec.y + 60), 13, gui::TEXT_MUTED);
-            } else {
-                float ay = altRec.y + 55.0f;
-                for (const auto& alt : rec.alternatives) {
-                    Rectangle aCard = { altRec.x + 16, ay, altRec.width - 32, 90 };
-                    gui::DrawCard(aCard, { 14, 22, 36, 255 }, gui::PANEL_BORDER, 0.06f);
+            DrawText("UPCOMING PRIORITY QUEUE", static_cast<int>(mainX + 24), static_cast<int>(queueRec.y + 16), 12, gui::BRAND_INDIGO);
 
-                    std::string aTitle = "#" + std::to_string(alt.task->id()) + " " + alt.task->title();
-                    if (aTitle.size() > 28) aTitle = aTitle.substr(0, 25) + "...";
-                    DrawText(aTitle.c_str(), static_cast<int>(aCard.x + 14), static_cast<int>(aCard.y + 14), 14, gui::TEXT_PRIMARY);
+            // Table Headers
+            float qy = queueRec.y + 40.0f;
+            DrawText("ID", static_cast<int>(mainX + 24), static_cast<int>(qy), 11, gui::TEXT_MUTED);
+            DrawText("TITLE", static_cast<int>(mainX + 64), static_cast<int>(qy), 11, gui::TEXT_MUTED);
+            DrawText("CATEGORY", static_cast<int>(mainX + 380), static_cast<int>(qy), 11, gui::TEXT_MUTED);
+            DrawText("PRIORITY", static_cast<int>(mainX + 480), static_cast<int>(qy), 11, gui::TEXT_MUTED);
+            DrawText("DEADLINE", static_cast<int>(mainX + 570), static_cast<int>(qy), 11, gui::TEXT_MUTED);
+            DrawText("SCORE", static_cast<int>(mainX + 680), static_cast<int>(qy), 11, gui::TEXT_MUTED);
+            DrawText("ACTION", static_cast<int>(mainX + 780), static_cast<int>(qy), 11, gui::TEXT_MUTED);
+            DrawLine(mainX + 24, qy + 18, mainX + mainW - 24, qy + 18, gui::CARD_BORDER);
 
-                    std::string meta = toString(alt.task->category()) + " | " + toString(alt.task->priority()) + " Pri | " + std::to_string(alt.task->duration()) + "m";
-                    DrawText(meta.c_str(), static_cast<int>(aCard.x + 14), static_cast<int>(aCard.y + 36), 12, gui::TEXT_MUTED);
+            qy += 26.0f;
+            int renderedQueue = 0;
+            for (const auto& alt : rec.alternatives) {
+                if (!alt.task || alt.task->status() != TaskStatus::PENDING) continue;
+                if (qy + 28.0f > queueRec.y + queueRec.height - 10.0f) break;
 
-                    std::ostringstream altSc;
-                    altSc << "Score: " << std::fixed << std::setprecision(1) << alt.score << " / 100";
-                    DrawText(altSc.str().c_str(), static_cast<int>(aCard.x + 14), static_cast<int>(aCard.y + 58), 12, gui::ACCENT_CYAN);
+                std::string idStr = "#" + std::to_string(alt.task->id());
+                DrawText(idStr.c_str(), static_cast<int>(mainX + 24), static_cast<int>(qy + 4), 11, gui::TEXT_MUTED);
 
-                    Rectangle completeAltBtn = { aCard.x + aCard.width - 110, aCard.y + 28, 95, 32 };
-                    if (gui::DrawButton(completeAltBtn, "Done", false, { 25, 40, 65, 255 })) {
-                        storage.toggleComplete(alt.task->id());
-                        statusNotice = "Completed alternative task #" + std::to_string(alt.task->id());
+                std::string tTitle = alt.task->title();
+                if (tTitle.size() > 40) tTitle = tTitle.substr(0, 37) + "...";
+                DrawText(tTitle.c_str(), static_cast<int>(mainX + 64), static_cast<int>(qy + 4), 12, gui::TEXT_PRIMARY);
+
+                DrawText(toString(alt.task->category()).c_str(), static_cast<int>(mainX + 380), static_cast<int>(qy + 4), 11, gui::TEXT_SECONDARY);
+
+                Rectangle priPill = { mainX + 480, qy + 2, 70.0f, 18.0f };
+                Color pfg = alt.task->priority() == Priority::HIGH ? gui::COLOR_RED : (alt.task->priority() == Priority::MEDIUM ? gui::COLOR_AMBER : gui::TEXT_MUTED);
+                Color pbg = alt.task->priority() == Priority::HIGH ? gui::COLOR_RED_BG : (alt.task->priority() == Priority::MEDIUM ? gui::COLOR_AMBER_BG : gui::SUBPANEL_BG);
+                gui::DrawPill(priPill, toString(alt.task->priority()).c_str(), pbg, pfg, 10);
+
+                std::string dlStr = alt.task->deadline().has_value() ? formatDateTime(*alt.task->deadline()).substr(5, 11) : "None";
+                DrawText(dlStr.c_str(), static_cast<int>(mainX + 570), static_cast<int>(qy + 4), 11, gui::TEXT_SECONDARY);
+
+                std::ostringstream sc;
+                sc << std::fixed << std::setprecision(1) << alt.score;
+                DrawText(sc.str().c_str(), static_cast<int>(mainX + 680), static_cast<int>(qy + 4), 12, gui::COLOR_GREEN);
+
+                Rectangle rowDone = { mainX + 780, qy, 80.0f, 22.0f };
+                if (gui::DrawButton(rowDone, "Complete", false, gui::SUBPANEL_BG, gui::BRAND_INDIGO, 10)) {
+                    Task* mutTask = storage.findByIdMutable(alt.task->id());
+                    if (mutTask) {
+                        mutTask->markCompleted();
+                        storage.appendHistory({ currentTimestamp(), alt.task->id(), alt.task->title(), alt.score, burnoutRiskLabel });
+                        storage.save();
+                        statusNotice = "Marked Task #" + std::to_string(alt.task->id()) + " complete.";
                     }
-
-                    ay += 105.0f;
                 }
+
+                qy += 30.0f;
+                renderedQueue++;
+            }
+
+            if (renderedQueue == 0) {
+                DrawText("No alternative candidates in queue.", static_cast<int>(mainX + 24), static_cast<int>(qy + 10), 12, gui::TEXT_MUTED);
             }
 
         } else if (currentTab == 1) {
             // ----------------------------------------------------------------
-            // TAB 1: 📋 TASK MANAGEMENT HUB
+            // TAB 1: TASK INVENTORY & CREATION
             // ----------------------------------------------------------------
-            Rectangle hubRec = { mainX, mainY, mainW, mainH };
-            gui::DrawCard(hubRec);
+            Rectangle invCard = { mainX, mainY, mainW, mainH };
+            gui::DrawCard(invCard);
 
-            DrawText("REGISTERED TASK INVENTORY", static_cast<int>(mainX + 24), static_cast<int>(mainY + 20), 16, gui::ACCENT_CYAN);
-            int tTitleW = MeasureText("REGISTERED TASK INVENTORY", 16);
-            std::string tCountStr = "(" + std::to_string(storage.tasks().size()) + " Total Registered)";
-            DrawText(tCountStr.c_str(), static_cast<int>(mainX + 24 + tTitleW + 12), static_cast<int>(mainY + 22), 14, gui::TEXT_MUTED);
+            DrawText("TASK INVENTORY & MANAGEMENT", static_cast<int>(mainX + 24), static_cast<int>(mainY + 20), 15, gui::BRAND_INDIGO);
 
-            Rectangle addBtnRec = { mainX + mainW - 160.0f, mainY + 16.0f, 136.0f, 34.0f };
-            if (gui::DrawButton(addBtnRec, showAddModal ? "Cancel" : "+ Create Task", showAddModal, gui::ACCENT_CYAN)) {
+            // Filter Buttons: All, Pending, Completed
+            Rectangle fAll = { mainX + 24.0f, mainY + 50.0f, 90.0f, 28.0f };
+            if (gui::DrawButton(fAll, "All Tasks", taskFilter == 0, gui::SUBPANEL_BG, gui::TEXT_PRIMARY, 11)) taskFilter = 0;
+
+            Rectangle fPen = { mainX + 122.0f, mainY + 50.0f, 90.0f, 28.0f };
+            if (gui::DrawButton(fPen, "Pending", taskFilter == 1, gui::SUBPANEL_BG, gui::TEXT_PRIMARY, 11)) taskFilter = 1;
+
+            Rectangle fCom = { mainX + 220.0f, mainY + 50.0f, 90.0f, 28.0f };
+            if (gui::DrawButton(fCom, "Completed", taskFilter == 2, gui::SUBPANEL_BG, gui::TEXT_PRIMARY, 11)) taskFilter = 2;
+
+            // + Add Task Toggle Button
+            Rectangle addBtn = { mainX + mainW - 160.0f, mainY + 50.0f, 136.0f, 28.0f };
+            if (gui::DrawButton(addBtn, showAddModal ? "Close Drawer" : "+ Create Task", showAddModal, gui::BRAND_INDIGO, gui::TEXT_WHITE, 11)) {
                 showAddModal = !showAddModal;
             }
 
-            DrawLine(mainX + 20, mainY + 60, mainX + mainW - 20, mainY + 60, gui::PANEL_BORDER);
+            float currentY = mainY + 90.0f;
 
+            // Inline Task Creation Drawer
             if (showAddModal) {
-                // Interactive Add Task Form Panel
-                Rectangle formRec = { mainX + 24, mainY + 75, mainW - 48, 220 };
-                gui::DrawCard(formRec, { 14, 22, 38, 255 }, gui::ACCENT_CYAN, 0.05f);
+                Rectangle modalR = { mainX + 20.0f, currentY, mainW - 40.0f, 150.0f };
+                gui::DrawCard(modalR, gui::SUBPANEL_BG, gui::CARD_BORDER_HIGH);
 
-                DrawText("CREATE A NEW TASK ENTITY", static_cast<int>(formRec.x + 20), static_cast<int>(formRec.y + 16), 14, gui::ACCENT_CYAN);
+                DrawText("NEW TASK SPECIFICATION", static_cast<int>(modalR.x + 16), static_cast<int>(modalR.y + 12), 11, gui::BRAND_INDIGO);
 
-                // Title Input Field
-                DrawText("Task Title (Type keyboard to edit):", static_cast<int>(formRec.x + 20), static_cast<int>(formRec.y + 44), 12, gui::TEXT_MUTED);
-                Rectangle inputRec = { formRec.x + 20, formRec.y + 64, formRec.width - 40, 32 };
-                DrawRectangleRec(inputRec, { 10, 14, 24, 255 });
-                DrawRectangleLinesEx(inputRec, 1.2f, gui::ACCENT_CYAN);
-                DrawText(titleInput, static_cast<int>(inputRec.x + 10), static_cast<int>(inputRec.y + 8), 14, gui::TEXT_PRIMARY);
+                // Title Input
+                DrawText("Title:", static_cast<int>(modalR.x + 16), static_cast<int>(modalR.y + 36), 11, gui::TEXT_MUTED);
+                Rectangle tBox = { modalR.x + 60.0f, modalR.y + 32.0f, 320.0f, 26.0f };
+                DrawRectangleRec(tBox, gui::CARD_BG);
+                DrawRectangleLinesEx(tBox, 1.0f, titleInputActive ? gui::BRAND_INDIGO : gui::CARD_BORDER);
+                DrawText(titleInput, static_cast<int>(tBox.x + 8), static_cast<int>(tBox.y + 6), 12, gui::TEXT_PRIMARY);
 
-                // Handle text input
-                int ch = GetCharPressed();
-                while (ch > 0) {
-                    if ((ch >= 32) && (ch <= 125) && (titleLen < 120)) {
-                        titleInput[titleLen] = static_cast<char>(ch);
-                        titleInput[titleLen + 1] = '\0';
-                        titleLen++;
-                    }
-                    ch = GetCharPressed();
-                }
-                if (IsKeyPressed(KEY_BACKSPACE) && titleLen > 0) {
-                    titleLen--;
-                    titleInput[titleLen] = '\0';
+                if (CheckCollisionPointRec(GetMousePosition(), tBox) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                    titleInputActive = true;
+                    emailInputActive = false;
                 }
 
                 // Category Buttons
-                DrawText("Category:", static_cast<int>(formRec.x + 20), static_cast<int>(formRec.y + 112), 12, gui::TEXT_MUTED);
-                const char* cats[] = { "Academic", "Personal", "Work", "Emergency" };
+                DrawText("Category:", static_cast<int>(modalR.x + 400.0f), static_cast<int>(modalR.y + 36), 11, gui::TEXT_MUTED);
+                const char* catNames[] = { "Academic", "Personal", "Work", "Emergency" };
                 for (int ci = 0; ci < 4; ++ci) {
-                    Rectangle catBtn = { formRec.x + 90 + (ci * 88.0f), formRec.y + 108.0f, 80.0f, 26.0f };
-                    if (gui::DrawButton(catBtn, cats[ci], newCatIdx == ci, { 25, 35, 55, 255 })) {
+                    Rectangle cb = { modalR.x + 465.0f + (ci * 82.0f), modalR.y + 32.0f, 76.0f, 24.0f };
+                    if (gui::DrawButton(cb, catNames[ci], newCatIdx == ci, gui::CARD_BG, gui::TEXT_PRIMARY, 10)) {
                         newCatIdx = ci;
                     }
                 }
 
                 // Priority Buttons
-                DrawText("Priority:", static_cast<int>(formRec.x + 470), static_cast<int>(formRec.y + 112), 12, gui::TEXT_MUTED);
-                const char* pris[] = { "Low", "Med", "High" };
+                DrawText("Priority:", static_cast<int>(modalR.x + 16), static_cast<int>(modalR.y + 74), 11, gui::TEXT_MUTED);
+                const char* priNames[] = { "Low", "Medium", "High" };
                 for (int pi = 0; pi < 3; ++pi) {
-                    Rectangle priBtn = { formRec.x + 530 + (pi * 65.0f), formRec.y + 108.0f, 58.0f, 26.0f };
-                    if (gui::DrawButton(priBtn, pris[pi], newPriIdx == pi, { 25, 35, 55, 255 })) {
+                    Rectangle pb = { modalR.x + 60.0f + (pi * 70.0f), modalR.y + 70.0f, 65.0f, 24.0f };
+                    if (gui::DrawButton(pb, priNames[pi], newPriIdx == pi, gui::CARD_BG, gui::TEXT_PRIMARY, 10)) {
                         newPriIdx = pi;
                     }
                 }
 
-                // Duration Selector
-                DrawText("Duration:", static_cast<int>(formRec.x + 20), static_cast<int>(formRec.y + 152), 12, gui::TEXT_MUTED);
-                int durPresets[] = { 15, 30, 45, 60, 90, 120 };
-                for (int di = 0; di < 6; ++di) {
-                    std::string dLabel = std::to_string(durPresets[di]) + "m";
-                    Rectangle durBtn = { formRec.x + 90 + (di * 58.0f), formRec.y + 148.0f, 52.0f, 26.0f };
-                    if (gui::DrawButton(durBtn, dLabel.c_str(), newDuration == durPresets[di], { 25, 35, 55, 255 })) {
-                        newDuration = durPresets[di];
+                // Energy Cost Buttons
+                DrawText("Energy:", static_cast<int>(modalR.x + 300.0f), static_cast<int>(modalR.y + 74), 11, gui::TEXT_MUTED);
+                const char* engNames[] = { "Low", "Med", "High" };
+                for (int ei = 0; ei < 3; ++ei) {
+                    Rectangle eb = { modalR.x + 350.0f + (ei * 55.0f), modalR.y + 70.0f, 50.0f, 24.0f };
+                    if (gui::DrawButton(eb, engNames[ei], newEnergyIdx == ei, gui::CARD_BG, gui::TEXT_PRIMARY, 10)) {
+                        newEnergyIdx = ei;
                     }
                 }
 
-                // Submit Button
-                Rectangle submitBtn = { formRec.x + formRec.width - 150, formRec.y + 148.0f, 130.0f, 36.0f };
-                if (gui::DrawButton(submitBtn, "+ Save Task", false, gui::ACCENT_GREEN, gui::BG_DARK)) {
-                    if (titleLen > 0) {
-                        TaskCategory cat = (newCatIdx == 3 ? TaskCategory::EMERGENCY : (newCatIdx == 2 ? TaskCategory::WORK : (newCatIdx == 1 ? TaskCategory::PERSONAL : TaskCategory::ACADEMIC)));
-                        Priority pri = (newPriIdx == 2 ? Priority::HIGH : (newPriIdx == 1 ? Priority::MEDIUM : Priority::LOW));
-                        EnergyLevel eng = (newEnergyIdx == 2 ? EnergyLevel::HIGH : (newEnergyIdx == 1 ? EnergyLevel::MEDIUM : EnergyLevel::LOW));
+                // Sliders: Duration & Deadline
+                Rectangle durS = { modalR.x + 530.0f, modalR.y + 82.0f, 100.0f, 8.0f };
+                gui::DrawSlider(durS, newDuration, 15, 240, "Duration", "m", gui::BRAND_INDIGO);
 
-                        Task newTask(storage.nextId(), titleInput, cat, pri, newDuration, std::nullopt, eng, newLaptopReq);
-                        storage.addTask(std::move(newTask));
-                        showAddModal = false;
-                        statusNotice = "New task created and saved to data/tasks.csv!";
-                    }
+                Rectangle dlS = { modalR.x + 650.0f, modalR.y + 82.0f, 100.0f, 8.0f };
+                gui::DrawSlider(dlS, newDeadlineHours, 2, 168, "Deadline", "h", gui::COLOR_AMBER);
+
+                // Save button
+                Rectangle saveBtn = { modalR.x + modalR.width - 130.0f, modalR.y + 70.0f, 110.0f, 32.0f };
+                if (gui::DrawButton(saveBtn, "Save Task", false, gui::BRAND_INDIGO, gui::TEXT_WHITE, 12)) {
+                    TaskCategory cat = static_cast<TaskCategory>(newCatIdx);
+                    Priority pri = static_cast<Priority>(newPriIdx);
+                    EnergyLevel eng = static_cast<EnergyLevel>(newEnergyIdx);
+                    TimePoint dl = now + std::chrono::hours(newDeadlineHours);
+
+                    storage.addTask(Task(storage.nextId(), titleInput, cat, pri, newDuration, dl, eng, true, {}));
+                    storage.save();
+                    showAddModal = false;
+                    statusNotice = "New task \"" + std::string(titleInput) + "\" added with deadline in " + std::to_string(newDeadlineHours) + " hours!";
                 }
+
+                currentY += 164.0f;
             }
 
-            // Task List
-            float listY = showAddModal ? mainY + 310.0f : mainY + 80.0f;
+            // Task Table Header
+            DrawText("ID", static_cast<int>(mainX + 24), static_cast<int>(currentY), 11, gui::TEXT_MUTED);
+            DrawText("TITLE", static_cast<int>(mainX + 64), static_cast<int>(currentY), 11, gui::TEXT_MUTED);
+            DrawText("CATEGORY", static_cast<int>(mainX + 340), static_cast<int>(currentY), 11, gui::TEXT_MUTED);
+            DrawText("PRIORITY", static_cast<int>(mainX + 440), static_cast<int>(currentY), 11, gui::TEXT_MUTED);
+            DrawText("DEADLINE", static_cast<int>(mainX + 530), static_cast<int>(currentY), 11, gui::TEXT_MUTED);
+            DrawText("STATUS", static_cast<int>(mainX + 670), static_cast<int>(currentY), 11, gui::TEXT_MUTED);
+            DrawText("ACTIONS", static_cast<int>(mainX + 780), static_cast<int>(currentY), 11, gui::TEXT_MUTED);
+            DrawLine(mainX + 20, currentY + 18, mainX + mainW - 20, currentY + 18, gui::CARD_BORDER);
 
-            if (storage.tasks().empty()) {
-                DrawText("No tasks registered in the system yet. Click '+ Create Task' above!", static_cast<int>(mainX + 40), static_cast<int>(listY + 40), 14, gui::ACCENT_AMBER);
-            } else {
-                float rowY = listY;
-                for (const auto& t : storage.tasks()) {
-                    if (rowY + 68.0f > mainY + mainH - 20.0f) break; // Viewport limit
+            currentY += 26.0f;
+            for (const auto& t : storage.tasks()) {
+                if (taskFilter == 1 && t.status() != TaskStatus::PENDING) continue;
+                if (taskFilter == 2 && t.status() != TaskStatus::COMPLETED) continue;
+                if (currentY + 28.0f > mainY + mainH - 20.0f) break;
 
-                    Rectangle rowRec = { mainX + 24, rowY, mainW - 48, 64 };
-                    bool isCompleted = (t.status() == TaskStatus::COMPLETED);
-                    Color rBg = isCompleted ? Color{ 14, 20, 30, 200 } : Color{ 16, 24, 40, 255 };
-                    gui::DrawCard(rowRec, rBg, isCompleted ? Color{ 25, 40, 55, 255 } : gui::PANEL_BORDER, 0.05f);
+                std::string idStr = "#" + std::to_string(t.id());
+                DrawText(idStr.c_str(), static_cast<int>(mainX + 24), static_cast<int>(currentY + 4), 11, gui::TEXT_MUTED);
 
-                    // Status indicator line
-                    Color stCol = isCompleted ? gui::ACCENT_GREEN : (t.priority() == Priority::HIGH ? gui::ACCENT_RED : gui::ACCENT_AMBER);
-                    DrawRectangle(static_cast<int>(rowRec.x + 2), static_cast<int>(rowRec.y + 6), 4, static_cast<int>(rowRec.height - 12), stCol);
+                std::string titleStr = t.title();
+                if (titleStr.size() > 36) titleStr = titleStr.substr(0, 33) + "...";
+                DrawText(titleStr.c_str(), static_cast<int>(mainX + 64), static_cast<int>(currentY + 4), 12, gui::TEXT_PRIMARY);
 
-                    // Task ID & Title
-                    std::string idStr = "#" + std::to_string(t.id());
-                    DrawText(idStr.c_str(), static_cast<int>(rowRec.x + 16), static_cast<int>(rowRec.y + 14), 14, gui::ACCENT_CYAN);
+                DrawText(toString(t.category()).c_str(), static_cast<int>(mainX + 340), static_cast<int>(currentY + 4), 11, gui::TEXT_SECONDARY);
 
-                    std::string tTitle = t.title();
-                    if (tTitle.size() > 38) tTitle = tTitle.substr(0, 35) + "...";
-                    DrawText(tTitle.c_str(), static_cast<int>(rowRec.x + 55), static_cast<int>(rowRec.y + 14), 15, isCompleted ? gui::TEXT_MUTED : gui::TEXT_PRIMARY);
+                Rectangle priPill = { mainX + 440, currentY + 2, 70.0f, 18.0f };
+                Color pfg = t.priority() == Priority::HIGH ? gui::COLOR_RED : (t.priority() == Priority::MEDIUM ? gui::COLOR_AMBER : gui::TEXT_MUTED);
+                Color pbg = t.priority() == Priority::HIGH ? gui::COLOR_RED_BG : (t.priority() == Priority::MEDIUM ? gui::COLOR_AMBER_BG : gui::SUBPANEL_BG);
+                gui::DrawPill(priPill, toString(t.priority()).c_str(), pbg, pfg, 10);
 
-                    // Sub meta info
-                    std::string subInfo = toString(t.category()) + "  |  " + toString(t.priority()) + " Pri  |  " +
-                                          std::to_string(t.duration()) + " min  |  Energy: " + toString(t.energyRequired());
-                    if (!t.dependsOn().empty()) {
-                        subInfo += "  |  Prereqs: [";
-                        for (size_t di = 0; di < t.dependsOn().size(); ++di) {
-                            if (di > 0) subInfo += ", ";
-                            subInfo += "#" + std::to_string(t.dependsOn()[di]);
+                std::string dlStr = t.deadline().has_value() ? formatDateTime(*t.deadline()).substr(5, 11) : "None";
+                DrawText(dlStr.c_str(), static_cast<int>(mainX + 530), static_cast<int>(currentY + 4), 11, gui::TEXT_SECONDARY);
+
+                Rectangle stPill = { mainX + 670, currentY + 2, 85.0f, 18.0f };
+                bool isDone = t.status() == TaskStatus::COMPLETED;
+                gui::DrawPill(stPill, toString(t.status()).c_str(), isDone ? gui::COLOR_GREEN_BG : gui::SUBPANEL_BG, isDone ? gui::COLOR_GREEN : gui::TEXT_SECONDARY, 10);
+
+                if (!isDone) {
+                    Rectangle bDone = { mainX + 780, currentY, 56.0f, 22.0f };
+                    if (gui::DrawButton(bDone, "Done", false, gui::SUBPANEL_BG, gui::COLOR_GREEN, 10)) {
+                        Task* mutTask = storage.findByIdMutable(t.id());
+                        if (mutTask) {
+                            mutTask->markCompleted();
+                            storage.save();
+                            statusNotice = "Completed Task #" + std::to_string(t.id());
                         }
-                        subInfo += "]";
                     }
-                    DrawText(subInfo.c_str(), static_cast<int>(rowRec.x + 55), static_cast<int>(rowRec.y + 36), 12, gui::TEXT_MUTED);
-
-                    // Toggle Complete Button
-                    Rectangle togBtn = { rowRec.x + rowRec.width - 195, rowRec.y + 16, 105, 32 };
-                    const char* togLabel = isCompleted ? "Reopen" : "Done";
-                    if (gui::DrawButton(togBtn, togLabel, false, isCompleted ? Color{ 25, 40, 60, 255 } : gui::ACCENT_GREEN, isCompleted ? gui::TEXT_PRIMARY : gui::BG_DARK)) {
-                        storage.toggleComplete(t.id());
-                        statusNotice = "Toggled status for Task #" + std::to_string(t.id());
-                    }
-
-                    // Delete Button
-                    Rectangle delBtn = { rowRec.x + rowRec.width - 78, rowRec.y + 16, 64, 32 };
-                    if (gui::DrawButton(delBtn, "Del", false, { 45, 20, 20, 255 }, gui::ACCENT_RED)) {
-                        storage.deleteTask(t.id());
-                        statusNotice = "Deleted Task #" + std::to_string(t.id());
-                    }
-
-                    rowY += 74.0f;
                 }
+
+                Rectangle bAlert = { mainX + 842, currentY, 50.0f, 22.0f };
+                if (gui::DrawButton(bAlert, "Alert", false, gui::SUBPANEL_BG, gui::BRAND_INDIGO, 10)) {
+                    DeadlineAlert da;
+                    da.taskId = t.id();
+                    da.taskTitle = t.title();
+                    da.priority = t.priority();
+                    da.hoursLeft = t.deadline().has_value() ? static_cast<int>(std::chrono::duration_cast<std::chrono::hours>(*t.deadline() - now).count()) : 24;
+                    da.deadlineFormatted = t.deadline().has_value() ? formatDateTime(*t.deadline()) : "Upcoming";
+                    da.urgencyLevel = da.hoursLeft <= 24 ? "CRITICAL" : "APPROACHING";
+                    std::string res;
+                    AlertService::sendEmailAlert(emailConfig, da, &res);
+                    statusNotice = res;
+                }
+
+                currentY += 30.0f;
             }
 
         } else if (currentTab == 2) {
             // ----------------------------------------------------------------
-            // TAB 2: 🔮 WHAT-IF SCENARIO SIMULATOR
+            // TAB 2: DEADLINES & EMAIL ALERTS SYSTEM (NEW)
             // ----------------------------------------------------------------
-            Rectangle simCard = { mainX, mainY, mainW, mainH };
-            gui::DrawCard(simCard);
+            Rectangle alertCard = { mainX, mainY, mainW, mainH };
+            gui::DrawCard(alertCard);
 
-            DrawText("WHAT-IF COUNTERFACTUAL SCENARIO SIMULATOR", static_cast<int>(mainX + 24), static_cast<int>(mainY + 20), 16, gui::ACCENT_CYAN);
-            DrawText("Simulate hypothetical changes to stamina, deadlines, or task sequences before committing.", static_cast<int>(mainX + 24), static_cast<int>(mainY + 44), 12, gui::TEXT_MUTED);
-            DrawLine(mainX + 20, mainY + 68, mainX + mainW - 20, mainY + 68, gui::PANEL_BORDER);
+            DrawText("DEADLINES RADAR & AUTOMATED EMAIL DISPATCH", static_cast<int>(mainX + 24), static_cast<int>(mainY + 18), 15, gui::BRAND_INDIGO);
 
-            // Scenario 1: Rest & Recovery
-            Rectangle sc1 = { mainX + 24, mainY + 85, (mainW - 64) / 2.0f, 280 };
-            gui::DrawCard(sc1, { 14, 22, 36, 255 }, gui::PANEL_BORDER, 0.05f);
-            DrawText("SCENARIO 1: REST & STAMINA RESTORATION", static_cast<int>(sc1.x + 20), static_cast<int>(sc1.y + 16), 13, gui::ACCENT_GREEN);
+            // 4 Urgency Counter Stat Cards
+            float cW = (mainW - 36.0f) / 4.0f;
+            float cH = 82.0f;
+            float topY = mainY + 46.0f;
 
-            Rectangle simS1 = { sc1.x + 20, sc1.y + 60, sc1.width - 40, 10 };
-            gui::DrawSlider(simS1, simEnergy, 10, 100, "Hypothetical Energy After Rest", "%", gui::ACCENT_GREEN);
+            gui::DrawStatCard({ mainX + 18.0f, topY, cW, cH }, "OVERDUE", std::to_string(overdueCount).c_str(),
+                              overdueCount > 0 ? "Requires Immediate Action" : "None Overdue",
+                              overdueCount > 0 ? gui::COLOR_RED : gui::COLOR_GREEN, "EXPIRED",
+                              overdueCount > 0 ? gui::COLOR_RED_BG : gui::COLOR_GREEN_BG,
+                              overdueCount > 0 ? gui::COLOR_RED : gui::COLOR_GREEN);
 
-            Rectangle simS2 = { sc1.x + 20, sc1.y + 110, sc1.width - 40, 10 };
-            gui::DrawSlider(simS2, simTime, 15, 240, "Hypothetical Focus Time", "m", gui::ACCENT_CYAN);
+            gui::DrawStatCard({ mainX + 18.0f + (cW + 6.0f), topY, cW, cH }, "CRITICAL (<24H)", std::to_string(criticalCount).c_str(),
+                              criticalCount > 0 ? "High Burnout Risk" : "Clear Schedule",
+                              criticalCount > 0 ? gui::COLOR_AMBER : gui::COLOR_GREEN, "< 24H",
+                              criticalCount > 0 ? gui::COLOR_AMBER_BG : gui::COLOR_GREEN_BG,
+                              criticalCount > 0 ? gui::COLOR_AMBER : gui::COLOR_GREEN);
 
-            UserState simulatedUser = userState;
-            simulatedUser.setEnergy(simEnergy);
-            simulatedUser.setAvailableTime(simTime);
-            simulatedUser.setStress(15); // Rest reduces stress
+            gui::DrawStatCard({ mainX + 18.0f + (cW + 6.0f) * 2, topY, cW, cH }, "APPROACHING (<72H)", std::to_string(approachingCount).c_str(),
+                              "Upcoming milestones", gui::COLOR_SKY, "< 72H", gui::COLOR_SKY_BG, gui::COLOR_SKY);
 
-            SimulationOutcome out1 = engine.simulateStateChange(storage.tasks(), userState, simulatedUser);
+            int totalMonitored = static_cast<int>(deadlineAlerts.size());
+            gui::DrawStatCard({ mainX + 18.0f + (cW + 6.0f) * 3, topY, cW, cH }, "MONITORED TASKS", std::to_string(totalMonitored).c_str(),
+                              "Pending with deadlines", gui::BRAND_INDIGO, "ACTIVE", gui::BRAND_INDIGO_BG, gui::BRAND_INDIGO);
 
-            DrawText("Simulated Decision Outcome:", static_cast<int>(sc1.x + 20), static_cast<int>(sc1.y + 155), 12, gui::TEXT_MUTED);
-            if (out1.recommendation.hasRecommendation) {
-                std::string sRec = ">> Top Choice: #" + std::to_string(out1.recommendation.topTask.task->id()) + " \"" + out1.recommendation.topTask.task->title() + "\"";
-                if (sRec.size() > 42) sRec = sRec.substr(0, 39) + "...";
-                DrawText(sRec.c_str(), static_cast<int>(sc1.x + 20), static_cast<int>(sc1.y + 175), 13, gui::ACCENT_CYAN);
-            }
-            for (size_t ni = 0; ni < out1.notes.size() && ni < 2; ++ni) {
-                DrawText(out1.notes[ni].c_str(), static_cast<int>(sc1.x + 20), static_cast<int>(sc1.y + 205 + (ni * 20)), 11, gui::TEXT_PRIMARY);
-            }
+            // Email Configuration & Dispatch Control Box
+            Rectangle configBox = { mainX + 18.0f, topY + cH + 12.0f, mainW - 36.0f, 90.0f };
+            gui::DrawCard(configBox, gui::SUBPANEL_BG, gui::CARD_BORDER_HIGH);
 
-            // Scenario 2: Postpone Deadline
-            Rectangle sc2 = { sc1.x + sc1.width + 16, mainY + 85, sc1.width, 280 };
-            gui::DrawCard(sc2, { 14, 22, 36, 255 }, gui::PANEL_BORDER, 0.05f);
-            DrawText("SCENARIO 2: POSTPONE TOP TASK DEADLINE", static_cast<int>(sc2.x + 20), static_cast<int>(sc2.y + 16), 13, gui::ACCENT_AMBER);
+            DrawText("NOTIFICATION DISPATCH CONFIGURATION", static_cast<int>(configBox.x + 16), static_cast<int>(configBox.y + 12), 11, gui::BRAND_INDIGO);
 
-            Rectangle simS3 = { sc2.x + 20, sc2.y + 60, sc2.width - 40, 10 };
-            gui::DrawSlider(simS3, simDelayHours, 1, 72, "Deadline Postponement", " hours", gui::ACCENT_AMBER);
+            // Recipient Email Input Box
+            DrawText("Recipient Email:", static_cast<int>(configBox.x + 16), static_cast<int>(configBox.y + 36), 11, gui::TEXT_MUTED);
+            Rectangle emailRec = { configBox.x + 115.0f, configBox.y + 32.0f, 260.0f, 26.0f };
+            DrawRectangleRec(emailRec, gui::CARD_BG);
+            DrawRectangleLinesEx(emailRec, 1.0f, emailInputActive ? gui::BRAND_INDIGO : gui::CARD_BORDER);
+            DrawText(emailInput, static_cast<int>(emailRec.x + 8), static_cast<int>(emailRec.y + 6), 12, gui::TEXT_PRIMARY);
 
-            if (rec.hasRecommendation) {
-                SimulationOutcome out2 = engine.simulateDelayTask(storage.tasks(), userState, rec.topTask.task->id(), simDelayHours);
-                DrawText("Simulated Outcome on Schedule Pressure:", static_cast<int>(sc2.x + 20), static_cast<int>(sc2.y + 115), 12, gui::TEXT_MUTED);
-                if (out2.recommendation.hasRecommendation) {
-                    std::string sRec = ">> Shifted Top Choice: #" + std::to_string(out2.recommendation.topTask.task->id()) + " \"" + out2.recommendation.topTask.task->title() + "\"";
-                    if (sRec.size() > 42) sRec = sRec.substr(0, 39) + "...";
-                    DrawText(sRec.c_str(), static_cast<int>(sc2.x + 20), static_cast<int>(sc2.y + 138), 13, gui::ACCENT_CYAN);
-                }
-                for (size_t ni = 0; ni < out2.notes.size() && ni < 3; ++ni) {
-                    DrawText(out2.notes[ni].c_str(), static_cast<int>(sc2.x + 20), static_cast<int>(sc2.y + 175 + (ni * 20)), 11, gui::TEXT_PRIMARY);
-                }
-            } else {
-                DrawText("No task currently recommended to delay.", static_cast<int>(sc2.x + 20), static_cast<int>(sc2.y + 120), 12, gui::TEXT_MUTED);
+            if (CheckCollisionPointRec(GetMousePosition(), emailRec) && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
+                emailInputActive = true;
+                titleInputActive = false;
             }
 
-            // Scenario 3: Complete First
-            Rectangle sc3 = { mainX + 24, mainY + 385, mainW - 48, 300 };
-            gui::DrawCard(sc3, { 14, 22, 36, 255 }, gui::PANEL_BORDER, 0.05f);
-            DrawText("SCENARIO 3: SPRINT COMPLETION & SUBSEQUENT ACTION PLANNING", static_cast<int>(sc3.x + 20), static_cast<int>(sc3.y + 16), 13, gui::ACCENT_CYAN);
+            // Mode Pill Toggle
+            Rectangle modePill = { configBox.x + 390.0f, configBox.y + 32.0f, 180.0f, 26.0f };
+            if (gui::DrawButton(modePill, emailConfig.simulationMode ? "Mode: SIMULATED + PING" : "Mode: LIVE SMTP", false, gui::CARD_BG, gui::TEXT_SECONDARY, 10)) {
+                emailConfig.simulationMode = !emailConfig.simulationMode;
+                statusNotice = emailConfig.simulationMode ? "Switched to Safe Simulation + Desktop Notification mode." : "Switched to Live SMTP delivery mode.";
+            }
 
-            if (rec.hasRecommendation) {
-                SimulationOutcome out3 = engine.simulateCompleteFirst(storage.tasks(), userState, rec.topTask.task->id());
-                int sy = static_cast<int>(sc3.y + 55);
-                for (const auto& note : out3.notes) {
-                    DrawText(note.c_str(), static_cast<int>(sc3.x + 20), sy, 13, gui::TEXT_PRIMARY);
-                    sy += 28;
+            // Buttons: Broadcast All & Send Test
+            Rectangle bcastBtn = { configBox.x + configBox.width - 290.0f, configBox.y + 28.0f, 170.0f, 34.0f };
+            if (gui::DrawButton(bcastBtn, "Broadcast All Deadlines", false, gui::BRAND_INDIGO, gui::TEXT_WHITE, 11)) {
+                std::string res;
+                AlertService::broadcastAllAlerts(emailConfig, deadlineAlerts, &res);
+                statusNotice = res;
+            }
+
+            Rectangle testEmailBtn = { configBox.x + configBox.width - 110.0f, configBox.y + 28.0f, 95.0f, 34.0f };
+            if (gui::DrawButton(testEmailBtn, "Send Test", false, gui::CARD_BG, gui::BRAND_INDIGO, 11)) {
+                DeadlineAlert testAlert;
+                testAlert.taskId = 101;
+                testAlert.taskTitle = "Project Sprint Review";
+                testAlert.priority = Priority::HIGH;
+                testAlert.hoursLeft = 12;
+                testAlert.deadlineFormatted = "Tomorrow 10:00 AM";
+                testAlert.urgencyLevel = "CRITICAL (<24h)";
+                std::string res;
+                AlertService::sendEmailAlert(emailConfig, testAlert, &res);
+                statusNotice = res;
+            }
+
+            DrawText("Tip: Click email box to edit recipient. Dispatches trigger native macOS desktop notification & persist to data/alerts.log.", static_cast<int>(configBox.x + 16), static_cast<int>(configBox.y + 68), 10, gui::TEXT_MUTED);
+
+            // Upcoming Deadlines Table
+            float tableY = configBox.y + configBox.height + 14.0f;
+            DrawText("UPCOMING DEADLINES RADAR", static_cast<int>(mainX + 24), static_cast<int>(tableY), 12, gui::BRAND_INDIGO);
+
+            tableY += 22.0f;
+            DrawText("ID", static_cast<int>(mainX + 24), static_cast<int>(tableY), 11, gui::TEXT_MUTED);
+            DrawText("TASK TITLE", static_cast<int>(mainX + 64), static_cast<int>(tableY), 11, gui::TEXT_MUTED);
+            DrawText("PRIORITY", static_cast<int>(mainX + 370), static_cast<int>(tableY), 11, gui::TEXT_MUTED);
+            DrawText("COUNTDOWN", static_cast<int>(mainX + 460), static_cast<int>(tableY), 11, gui::TEXT_MUTED);
+            DrawText("DEADLINE DATE", static_cast<int>(mainX + 580), static_cast<int>(tableY), 11, gui::TEXT_MUTED);
+            DrawText("DISPATCH EMAIL", static_cast<int>(mainX + 750), static_cast<int>(tableY), 11, gui::TEXT_MUTED);
+            DrawLine(mainX + 20, tableY + 16, mainX + mainW - 20, tableY + 16, gui::CARD_BORDER);
+
+            tableY += 22.0f;
+            int renderedAlerts = 0;
+            for (const auto& a : deadlineAlerts) {
+                if (tableY + 26.0f > mainY + mainH - 120.0f) break;
+
+                std::string idStr = "#" + std::to_string(a.taskId);
+                DrawText(idStr.c_str(), static_cast<int>(mainX + 24), static_cast<int>(tableY + 3), 11, gui::TEXT_MUTED);
+
+                std::string titleStr = a.taskTitle;
+                if (titleStr.size() > 36) titleStr = titleStr.substr(0, 33) + "...";
+                DrawText(titleStr.c_str(), static_cast<int>(mainX + 64), static_cast<int>(tableY + 3), 12, gui::TEXT_PRIMARY);
+
+                Rectangle pPill = { mainX + 370, tableY + 1, 70.0f, 18.0f };
+                Color pfg = a.priority == Priority::HIGH ? gui::COLOR_RED : (a.priority == Priority::MEDIUM ? gui::COLOR_AMBER : gui::TEXT_MUTED);
+                Color pbg = a.priority == Priority::HIGH ? gui::COLOR_RED_BG : (a.priority == Priority::MEDIUM ? gui::COLOR_AMBER_BG : gui::SUBPANEL_BG);
+                gui::DrawPill(pPill, toString(a.priority).c_str(), pbg, pfg, 10);
+
+                Rectangle cdPill = { mainX + 460, tableY + 1, 105.0f, 18.0f };
+                Color cdfg = a.isOverdue ? gui::COLOR_RED : (a.hoursLeft <= 24 ? gui::COLOR_RED : (a.hoursLeft <= 72 ? gui::COLOR_AMBER : gui::TEXT_SECONDARY));
+                Color cdbg = a.isOverdue ? gui::COLOR_RED_BG : (a.hoursLeft <= 24 ? gui::COLOR_RED_BG : (a.hoursLeft <= 72 ? gui::COLOR_AMBER_BG : gui::SUBPANEL_BG));
+                std::string cdText = a.isOverdue ? "OVERDUE" : (std::to_string(a.hoursLeft) + "h remaining");
+                gui::DrawPill(cdPill, cdText.c_str(), cdbg, cdfg, 10);
+
+                DrawText(a.deadlineFormatted.c_str(), static_cast<int>(mainX + 580), static_cast<int>(tableY + 3), 11, gui::TEXT_SECONDARY);
+
+                Rectangle rowSend = { mainX + 750, tableY, 130.0f, 22.0f };
+                if (gui::DrawButton(rowSend, "Send Alert Email", false, gui::SUBPANEL_BG, gui::BRAND_INDIGO, 10)) {
+                    std::string res;
+                    AlertService::sendEmailAlert(emailConfig, a, &res);
+                    statusNotice = res;
                 }
-                if (out3.recommendation.hasRecommendation) {
-                    std::string nxt = ">> Projected Follow-Up Step: Task #" + std::to_string(out3.recommendation.topTask.task->id()) +
-                                      " \"" + out3.recommendation.topTask.task->title() + "\" (Score: " +
-                                      std::to_string(static_cast<int>(out3.recommendation.topTask.score)) + "/100)";
-                    DrawText(nxt.c_str(), static_cast<int>(sc3.x + 20), sy + 10, 14, gui::ACCENT_GREEN);
+
+                tableY += 28.0f;
+                renderedAlerts++;
+            }
+
+            if (renderedAlerts == 0) {
+                DrawText("No pending tasks have upcoming deadlines.", static_cast<int>(mainX + 24), static_cast<int>(tableY + 8), 12, gui::TEXT_MUTED);
+                tableY += 28.0f;
+            }
+
+            // Recent Alerts Audit Log Box (Bottom)
+            Rectangle logRec = { mainX + 18.0f, tableY + 12.0f, mainW - 36.0f, mainY + mainH - (tableY + 20.0f) };
+            if (logRec.height > 60.0f) {
+                gui::DrawCard(logRec, gui::SUBPANEL_BG, gui::CARD_BORDER);
+                DrawText("RECENT DISPATCH AUDIT LOG (data/alerts.log)", static_cast<int>(logRec.x + 14), static_cast<int>(logRec.y + 10), 10, gui::BRAND_INDIGO);
+
+                auto alertLogs = AlertService::loadAlertLogs();
+                float ly = logRec.y + 28.0f;
+                for (int li = static_cast<int>(alertLogs.size()) - 1; li >= 0 && li >= static_cast<int>(alertLogs.size()) - 3; --li) {
+                    if (ly + 18.0f > logRec.y + logRec.height) break;
+                    const auto& al = alertLogs[li];
+                    std::string logLine = "[" + al.timestamp + "] " + al.status + " -> " + al.recipient + " (" + al.message + ")";
+                    if (logLine.size() > 90) logLine = logLine.substr(0, 87) + "...";
+                    DrawText(logLine.c_str(), static_cast<int>(logRec.x + 14), static_cast<int>(ly), 10, gui::TEXT_SECONDARY);
+                    ly += 16.0f;
                 }
-            } else {
-                DrawText("No pending task eligible for sequence simulation.", static_cast<int>(sc3.x + 20), static_cast<int>(sc3.y + 60), 13, gui::TEXT_MUTED);
             }
 
         } else if (currentTab == 3) {
             // ----------------------------------------------------------------
-            // TAB 3: ⚠️ BOTTLENECK & CONFLICT DETECTION
+            // TAB 3: WHAT-IF SCENARIO SIMULATOR
             // ----------------------------------------------------------------
-            Rectangle botCard = { mainX, mainY, mainW, mainH };
-            gui::DrawCard(botCard);
+            Rectangle simCard = { mainX, mainY, mainW, mainH };
+            gui::DrawCard(simCard);
 
-            DrawText("SYSTEM CONFLICT, PREREQUISITE & DEADLOCK DETECTOR", static_cast<int>(mainX + 24), static_cast<int>(mainY + 20), 16, gui::ACCENT_RED);
-            DrawLine(mainX + 20, mainY + 54, mainX + mainW - 20, mainY + 54, gui::PANEL_BORDER);
+            DrawText("WHAT-IF SCENARIO SIMULATOR", static_cast<int>(mainX + 24), static_cast<int>(mainY + 20), 15, gui::BRAND_INDIGO);
+            DrawText("Test hypothetical biometric and scheduling adjustments before applying them to real tasks.", static_cast<int>(mainX + 24), static_cast<int>(mainY + 40), 11, gui::TEXT_MUTED);
 
-            if (conflicts.empty()) {
-                Rectangle okBox = { mainX + 40, mainY + 80, mainW - 80, 120 };
-                gui::DrawCard(okBox, { 14, 30, 24, 255 }, gui::ACCENT_GREEN, 0.06f);
-                DrawText("[OK] ZERO ACTIVE CONFLICTS DETECTED", static_cast<int>(okBox.x + 24), static_cast<int>(okBox.y + 24), 16, gui::ACCENT_GREEN);
-                DrawText("All task prerequisites are satisfied and schedule deadlines are viable.", static_cast<int>(okBox.x + 24), static_cast<int>(okBox.y + 54), 13, gui::TEXT_PRIMARY);
-            } else {
-                float cy = mainY + 80.0f;
-                for (const auto& c : conflicts) {
-                    Rectangle cRec = { mainX + 30, cy, mainW - 60, 95 };
-                    bool isCrit = (c.severity == "CRITICAL");
-                    gui::DrawCard(cRec, isCrit ? Color{ 35, 18, 20, 255 } : Color{ 35, 30, 16, 255 }, isCrit ? gui::ACCENT_RED : gui::ACCENT_AMBER, 0.05f);
+            // Simulation Controls Panel
+            Rectangle ctrlRec = { mainX + 20.0f, mainY + 68.0f, mainW - 40.0f, 130.0f };
+            gui::DrawCard(ctrlRec, gui::SUBPANEL_BG, gui::CARD_BORDER_HIGH);
 
-                    std::string header = "[" + c.severity + "] " + c.type;
-                    DrawText(header.c_str(), static_cast<int>(cRec.x + 16), static_cast<int>(cRec.y + 14), 13, isCrit ? gui::ACCENT_RED : gui::ACCENT_AMBER);
+            DrawText("SIMULATION PARAMETERS", static_cast<int>(ctrlRec.x + 16), static_cast<int>(ctrlRec.y + 12), 11, gui::BRAND_INDIGO);
 
-                    if (c.message.size() > 88) {
-                        size_t splitPos = c.message.rfind(' ', 88);
-                        if (splitPos == std::string::npos) splitPos = 88;
-                        std::string line1 = c.message.substr(0, splitPos);
-                        std::string line2 = c.message.substr(splitPos + 1);
-                        DrawText(line1.c_str(), static_cast<int>(cRec.x + 16), static_cast<int>(cRec.y + 38), 13, gui::TEXT_PRIMARY);
-                        DrawText(line2.c_str(), static_cast<int>(cRec.x + 16), static_cast<int>(cRec.y + 60), 13, gui::TEXT_PRIMARY);
-                    } else {
-                        DrawText(c.message.c_str(), static_cast<int>(cRec.x + 16), static_cast<int>(cRec.y + 38), 13, gui::TEXT_PRIMARY);
-                    }
+            Rectangle sEnergy = { ctrlRec.x + 20.0f, ctrlRec.y + 44.0f, 260.0f, 8.0f };
+            gui::DrawSlider(sEnergy, simEnergy, 10, 100, "Simulated Stamina Level", "%", gui::BRAND_INDIGO);
 
-                    cy += 110.0f;
+            Rectangle sDelay = { ctrlRec.x + 320.0f, ctrlRec.y + 44.0f, 260.0f, 8.0f };
+            gui::DrawSlider(sDelay, simDelayHours, 1, 72, "Hypothetical Deadline Delay", " hours", gui::COLOR_AMBER);
+
+            // Task Selector
+            DrawText("Target Task to Delay:", static_cast<int>(ctrlRec.x + 620.0f), static_cast<int>(ctrlRec.y + 26), 11, gui::TEXT_MUTED);
+            std::string selStr = "Task #" + std::to_string(simSelectedTaskId);
+            Rectangle tSelBtn = { ctrlRec.x + 620.0f, ctrlRec.y + 44.0f, 120.0f, 26.0f };
+            if (gui::DrawButton(tSelBtn, selStr.c_str(), false, gui::CARD_BG, gui::BRAND_INDIGO, 11)) {
+                simSelectedTaskId++;
+                if (simSelectedTaskId > 4) simSelectedTaskId = 1;
+            }
+
+            // Action Buttons
+            Rectangle btnDelay = { ctrlRec.x + 20.0f, ctrlRec.y + 82.0f, 200.0f, 32.0f };
+            if (gui::DrawButton(btnDelay, "Simulate Deadline Delay", false, gui::CARD_BG, gui::BRAND_INDIGO, 11)) {
+                auto outcome = engine.simulateDelayTask(storage.tasks(), userState, simSelectedTaskId, simDelayHours);
+                simRec = outcome.recommendation;
+                simBurnoutRisk = burnoutRiskScore;
+                simDescription = "Pushed Task #" + std::to_string(simSelectedTaskId) + " deadline by +" + std::to_string(simDelayHours) + " hours";
+                simActive = true;
+                statusNotice = "Simulation executed: " + simDescription;
+            }
+
+            Rectangle btnDone = { ctrlRec.x + 230.0f, ctrlRec.y + 82.0f, 220.0f, 32.0f };
+            if (gui::DrawButton(btnDone, "Simulate Completing Top Task", false, gui::CARD_BG, gui::COLOR_GREEN, 11)) {
+                if (rec.topTask.task) {
+                    auto outcome = engine.simulateCompleteFirst(storage.tasks(), userState, rec.topTask.task->id());
+                    simRec = outcome.recommendation;
+                    simBurnoutRisk = burnoutRiskScore;
+                    simDescription = "Completed Top Task #" + std::to_string(rec.topTask.task->id()) + " (\"" + rec.topTask.task->title() + "\")";
+                    simActive = true;
+                    statusNotice = "Simulation executed: " + simDescription;
                 }
+            }
+
+            Rectangle btnReset = { ctrlRec.x + 460.0f, ctrlRec.y + 82.0f, 150.0f, 32.0f };
+            if (gui::DrawButton(btnReset, "Reset Baseline", false, gui::CARD_BG, gui::TEXT_MUTED, 11)) {
+                simActive = false;
+                statusNotice = "Simulation reset to live baseline.";
+            }
+
+            // Side-by-Side Comparison
+            float compY = ctrlRec.y + ctrlRec.height + 18.0f;
+            float compW = (mainW - 50.0f) / 2.0f;
+            float compH = mainH - (ctrlRec.height + 120.0f);
+
+            // Left Card: Live Baseline
+            Rectangle leftR = { mainX + 20.0f, compY, compW, compH };
+            gui::DrawCard(leftR);
+
+            DrawText("LIVE ENGINE BASELINE", static_cast<int>(leftR.x + 18), static_cast<int>(leftR.y + 16), 12, gui::BRAND_INDIGO);
+            DrawText("Current production schedule state", static_cast<int>(leftR.x + 18), static_cast<int>(leftR.y + 32), 10, gui::TEXT_MUTED);
+            DrawLine(leftR.x + 18, leftR.y + 48, leftR.x + leftR.width - 18, leftR.y + 48, gui::CARD_BORDER);
+
+            if (rec.topTask.task) {
+                DrawText("Recommended Action:", static_cast<int>(leftR.x + 18), static_cast<int>(leftR.y + 60), 11, gui::TEXT_MUTED);
+                std::string tTitle = "#" + std::to_string(rec.topTask.task->id()) + " " + rec.topTask.task->title();
+                DrawText(tTitle.c_str(), static_cast<int>(leftR.x + 18), static_cast<int>(leftR.y + 78), 13, gui::TEXT_PRIMARY);
+
+                std::ostringstream sc;
+                sc << std::fixed << std::setprecision(1) << rec.topTask.score;
+                DrawText(("Alignment Score: " + sc.str() + " / 100").c_str(), static_cast<int>(leftR.x + 18), static_cast<int>(leftR.y + 110), 12, gui::COLOR_GREEN);
+
+                std::ostringstream bRisk;
+                bRisk << std::fixed << std::setprecision(1) << burnoutRiskScore << "% (" << burnoutRiskLabel << ")";
+                DrawText(("Burnout Risk: " + bRisk.str()).c_str(), static_cast<int>(leftR.x + 18), static_cast<int>(leftR.y + 130), 12, gui::COLOR_AMBER);
+            }
+
+            // Right Card: Simulated Scenario
+            Rectangle rightR = { mainX + 30.0f + compW, compY, compW, compH };
+            gui::DrawCard(rightR, simActive ? gui::BRAND_INDIGO_BG : gui::CARD_BG, simActive ? gui::BRAND_INDIGO : gui::CARD_BORDER);
+
+            DrawText("SIMULATED OUTCOME", static_cast<int>(rightR.x + 18), static_cast<int>(rightR.y + 16), 12, gui::BRAND_INDIGO);
+            DrawText(simActive ? simDescription.c_str() : "No simulation active (run scenario above)", static_cast<int>(rightR.x + 18), static_cast<int>(rightR.y + 32), 10, gui::TEXT_MUTED);
+            DrawLine(rightR.x + 18, rightR.y + 48, rightR.x + rightR.width - 18, rightR.y + 48, gui::CARD_BORDER);
+
+            if (simActive && simRec.topTask.task) {
+                DrawText("Projected Next Action:", static_cast<int>(rightR.x + 18), static_cast<int>(rightR.y + 60), 11, gui::TEXT_MUTED);
+                std::string stTitle = "#" + std::to_string(simRec.topTask.task->id()) + " " + simRec.topTask.task->title();
+                DrawText(stTitle.c_str(), static_cast<int>(rightR.x + 18), static_cast<int>(rightR.y + 78), 13, gui::TEXT_PRIMARY);
+
+                std::ostringstream sc;
+                sc << std::fixed << std::setprecision(1) << simRec.topTask.score;
+                DrawText(("Projected Score: " + sc.str() + " / 100").c_str(), static_cast<int>(rightR.x + 18), static_cast<int>(rightR.y + 110), 12, gui::COLOR_GREEN);
+
+                std::ostringstream bRisk;
+                bRisk << std::fixed << std::setprecision(1) << simBurnoutRisk << "%";
+                DrawText(("Projected Burnout Risk: " + bRisk.str()).c_str(), static_cast<int>(rightR.x + 18), static_cast<int>(rightR.y + 130), 12, gui::COLOR_AMBER);
+
+                // Delta insight pill
+                double scoreDelta = simRec.topTask.score - (rec.topTask.task ? rec.topTask.score : 0.0);
+                std::ostringstream deltaSs;
+                deltaSs << (scoreDelta >= 0 ? "+" : "") << std::fixed << std::setprecision(1) << scoreDelta << " Score Delta";
+                Rectangle dPill = { rightR.x + 18.0f, rightR.y + 170.0f, 150.0f, 24.0f };
+                gui::DrawPill(dPill, deltaSs.str().c_str(), scoreDelta >= 0 ? gui::COLOR_GREEN_BG : gui::COLOR_RED_BG, scoreDelta >= 0 ? gui::COLOR_GREEN : gui::COLOR_RED, 11);
+            } else if (!simActive) {
+                DrawText("Adjust sliders above and click 'Simulate' to test outcomes.", static_cast<int>(rightR.x + 18), static_cast<int>(rightR.y + 80), 12, gui::TEXT_MUTED);
             }
 
         } else if (currentTab == 4) {
             // ----------------------------------------------------------------
-            // TAB 4: 📜 DECISION AUDIT LOG
+            // TAB 4: BOTTLENECKS & CAPACITY
+            // ----------------------------------------------------------------
+            Rectangle botCard = { mainX, mainY, mainW, mainH };
+            gui::DrawCard(botCard);
+
+            DrawText("BOTTLENECK RADAR & WORKLOAD CAPACITY", static_cast<int>(mainX + 24), static_cast<int>(mainY + 20), 15, gui::BRAND_INDIGO);
+
+            // Workload Capacity Analysis Box
+            Rectangle capR = { mainX + 20.0f, mainY + 54.0f, mainW - 40.0f, 120.0f };
+            gui::DrawCard(capR, gui::SUBPANEL_BG, gui::CARD_BORDER);
+
+            DrawText("SCHEDULE WORKLOAD CAPACITY", static_cast<int>(capR.x + 18), static_cast<int>(capR.y + 14), 11, gui::BRAND_INDIGO);
+
+            std::string capInfo = "Required pending time: " + std::to_string(workload.totalPendingMinutes) + " mins  |  Available focus window: " +
+                                  std::to_string(userState.availableTime()) + " mins";
+            DrawText(capInfo.c_str(), static_cast<int>(capR.x + 18), static_cast<int>(capR.y + 36), 12, gui::TEXT_PRIMARY);
+
+            float capPct = (userState.availableTime() > 0) ? (workload.totalPendingMinutes * 100.0f / userState.availableTime()) : 100.0f;
+            Rectangle capProg = { capR.x + 18.0f, capR.y + 60.0f, capR.width - 36.0f, 8.0f };
+            gui::DrawProgressBar(capProg, capPct, capPct <= 100.0f ? gui::COLOR_GREEN : gui::COLOR_RED);
+
+            std::string capAssessment = capPct <= 100.0f ? "Viable: All pending tasks fit within your declared available focus time."
+                                                         : "Capacity Deficit: Total pending workload exceeds available focus window! Prioritize or reschedule.";
+            DrawText(capAssessment.c_str(), static_cast<int>(capR.x + 18), static_cast<int>(capR.y + 82), 11, capPct <= 100.0f ? gui::COLOR_GREEN : gui::COLOR_RED);
+
+            // Bottlenecks & Conflicts List
+            float confY = capR.y + capR.height + 20.0f;
+            DrawText("CONFLICT & DEADLINE COLLISION AUDIT", static_cast<int>(mainX + 24), static_cast<int>(confY), 12, gui::BRAND_INDIGO);
+
+            confY += 24.0f;
+            if (conflicts.empty()) {
+                Rectangle okBox = { mainX + 20.0f, confY, mainW - 40.0f, 90.0f };
+                gui::DrawCard(okBox, gui::COLOR_GREEN_BG, gui::COLOR_GREEN);
+                DrawText("[OK] ZERO CONFLICTS DETECTED", static_cast<int>(okBox.x + 20), static_cast<int>(okBox.y + 18), 14, gui::COLOR_GREEN);
+                DrawText("All prerequisites are satisfied, and deadline spacing is sufficient.", static_cast<int>(okBox.x + 20), static_cast<int>(okBox.y + 42), 12, gui::TEXT_PRIMARY);
+            } else {
+                for (const auto& c : conflicts) {
+                    if (confY + 70.0f > mainY + mainH - 20.0f) break;
+                    Rectangle cRec = { mainX + 20.0f, confY, mainW - 40.0f, 65.0f };
+                    gui::DrawCard(cRec, gui::COLOR_RED_BG, gui::COLOR_RED);
+
+                    std::string cTitle = "[!] Scheduling Conflict (" + c.type + ")";
+                    DrawText(cTitle.c_str(), static_cast<int>(cRec.x + 16), static_cast<int>(cRec.y + 10), 12, gui::COLOR_RED);
+                    DrawText(c.message.c_str(), static_cast<int>(cRec.x + 16), static_cast<int>(cRec.y + 30), 11, gui::TEXT_PRIMARY);
+
+                    confY += 75.0f;
+                }
+            }
+
+        } else if (currentTab == 5) {
+            // ----------------------------------------------------------------
+            // TAB 5: AUDIT TRAIL
             // ----------------------------------------------------------------
             Rectangle histCard = { mainX, mainY, mainW, mainH };
             gui::DrawCard(histCard);
 
-            DrawText("PAST DECISION AUDIT TRAIL", static_cast<int>(mainX + 24), static_cast<int>(mainY + 20), 16, gui::ACCENT_CYAN);
-            DrawLine(mainX + 20, mainY + 54, mainX + mainW - 20, mainY + 54, gui::PANEL_BORDER);
+            DrawText("HISTORICAL DECISION AUDIT TRAIL", static_cast<int>(mainX + 24), static_cast<int>(mainY + 20), 15, gui::BRAND_INDIGO);
+            DrawText("Permanent audit record of executed tasks and decision metrics (data/history.csv)", static_cast<int>(mainX + 24), static_cast<int>(mainY + 40), 11, gui::TEXT_MUTED);
+
+            Rectangle syncBtn = { mainX + mainW - 160.0f, mainY + 20.0f, 136.0f, 28.0f };
+            if (gui::DrawButton(syncBtn, "Export / Save State", false, gui::SUBPANEL_BG, gui::BRAND_INDIGO, 11)) {
+                storage.save();
+                statusNotice = "Database and audit history synchronized to disk.";
+            }
 
             auto history = storage.loadHistory();
+            float ty = mainY + 75.0f;
+            DrawText("TIMESTAMP", static_cast<int>(mainX + 24), static_cast<int>(ty), 11, gui::TEXT_MUTED);
+            DrawText("TASK", static_cast<int>(mainX + 180), static_cast<int>(ty), 11, gui::TEXT_MUTED);
+            DrawText("TITLE", static_cast<int>(mainX + 250), static_cast<int>(ty), 11, gui::TEXT_MUTED);
+            DrawText("SCORE", static_cast<int>(mainX + 660), static_cast<int>(ty), 11, gui::TEXT_MUTED);
+            DrawText("BURNOUT RISK", static_cast<int>(mainX + 760), static_cast<int>(ty), 11, gui::TEXT_MUTED);
+            DrawLine(mainX + 20, ty + 18, mainX + mainW - 20, ty + 18, gui::CARD_BORDER);
+
+            ty += 26.0f;
             if (history.empty()) {
-                DrawText("No decisions recorded yet. Run 'Log Decision' on the Decision HUD!", static_cast<int>(mainX + 40), static_cast<int>(mainY + 80), 14, gui::TEXT_MUTED);
+                DrawText("No decisions logged yet. Complete tasks on the Executive HUD to build history!", static_cast<int>(mainX + 24), static_cast<int>(ty + 10), 12, gui::TEXT_MUTED);
             } else {
-                // Table header
-                float ty = mainY + 75.0f;
-                DrawText("TIMESTAMP", static_cast<int>(mainX + 30), static_cast<int>(ty), 12, gui::TEXT_MUTED);
-                DrawText("TASK", static_cast<int>(mainX + 200), static_cast<int>(ty), 12, gui::TEXT_MUTED);
-                DrawText("TITLE", static_cast<int>(mainX + 270), static_cast<int>(ty), 12, gui::TEXT_MUTED);
-                DrawText("SCORE", static_cast<int>(mainX + 680), static_cast<int>(ty), 12, gui::TEXT_MUTED);
-                DrawText("RISK LEVEL", static_cast<int>(mainX + 780), static_cast<int>(ty), 12, gui::TEXT_MUTED);
-                DrawLine(mainX + 20, ty + 20, mainX + mainW - 20, ty + 20, gui::PANEL_BORDER);
-
-                ty += 32.0f;
                 for (int hi = static_cast<int>(history.size()) - 1; hi >= 0; --hi) {
-                    if (ty + 30.0f > mainY + mainH - 20.0f) break;
-
+                    if (ty + 28.0f > mainY + mainH - 20.0f) break;
                     const auto& h = history[hi];
-                    DrawText(h.timestamp.c_str(), static_cast<int>(mainX + 30), static_cast<int>(ty), 12, gui::TEXT_PRIMARY);
+
+                    DrawText(h.timestamp.c_str(), static_cast<int>(mainX + 24), static_cast<int>(ty + 3), 11, gui::TEXT_SECONDARY);
 
                     std::string idStr = "#" + std::to_string(h.taskId);
-                    DrawText(idStr.c_str(), static_cast<int>(mainX + 200), static_cast<int>(ty), 12, gui::ACCENT_CYAN);
+                    DrawText(idStr.c_str(), static_cast<int>(mainX + 180), static_cast<int>(ty + 3), 11, gui::BRAND_INDIGO);
 
-                    std::string titleStr = h.title;
-                    if (titleStr.size() > 36) titleStr = titleStr.substr(0, 33) + "...";
-                    DrawText(titleStr.c_str(), static_cast<int>(mainX + 270), static_cast<int>(ty), 12, gui::TEXT_PRIMARY);
+                    std::string tTitle = h.title;
+                    if (tTitle.size() > 42) tTitle = tTitle.substr(0, 39) + "...";
+                    DrawText(tTitle.c_str(), static_cast<int>(mainX + 250), static_cast<int>(ty + 3), 12, gui::TEXT_PRIMARY);
 
-                    std::ostringstream scStr;
-                    scStr << std::fixed << std::setprecision(1) << h.score;
-                    DrawText(scStr.str().c_str(), static_cast<int>(mainX + 680), static_cast<int>(ty), 12, gui::ACCENT_GREEN);
+                    std::ostringstream sc;
+                    sc << std::fixed << std::setprecision(1) << h.score;
+                    DrawText(sc.str().c_str(), static_cast<int>(mainX + 660), static_cast<int>(ty + 3), 12, gui::COLOR_GREEN);
 
-                    DrawText(h.risk.c_str(), static_cast<int>(mainX + 780), static_cast<int>(ty), 12, h.risk == "CRITICAL" ? gui::ACCENT_RED : gui::ACCENT_AMBER);
+                    Rectangle rPill = { mainX + 760, ty + 1, 80.0f, 18.0f };
+                    Color rfg = h.risk == "CRITICAL" ? gui::COLOR_RED : (h.risk == "ELEVATED" ? gui::COLOR_AMBER : gui::COLOR_GREEN);
+                    Color rbg = h.risk == "CRITICAL" ? gui::COLOR_RED_BG : (h.risk == "ELEVATED" ? gui::COLOR_AMBER_BG : gui::COLOR_GREEN_BG);
+                    gui::DrawPill(rPill, h.risk.c_str(), rbg, rfg, 10);
 
                     ty += 28.0f;
                 }
             }
         }
+
+        // ====================================================================
+        // FOOTER STATUS BAR
+        // ====================================================================
+        DrawRectangle(0, screenHeight - 24, screenWidth, 24, gui::CARD_BG);
+        DrawLine(0, screenHeight - 24, screenWidth, screenHeight - 24, gui::CARD_BORDER);
+
+        std::string footerText = "J.A.R.V.I.S. Enterprise v2.4  |  Storage: data/  |  " + statusNotice;
+        DrawText(footerText.c_str(), 18, screenHeight - 17, 11, gui::TEXT_SECONDARY);
 
         EndDrawing();
 
@@ -2271,6 +2964,7 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
 }
 
 } // namespace jarvis
+
 
 // ============================================================================
 // MAIN FUNCTION ENTRY POINT

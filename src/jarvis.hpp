@@ -330,7 +330,49 @@ public:
 };
 
 // ============================================================================
-// SECTION 6: HUMAN-CENTRIC TERMINAL UI
+// SECTION 6: DEADLINE & EMAIL ALERT SYSTEM
+// ============================================================================
+
+struct DeadlineAlert {
+    int taskId = 0;
+    std::string taskTitle;
+    Priority priority = Priority::LOW;
+    int hoursLeft = 0;
+    std::string deadlineFormatted;
+    std::string urgencyLevel; // "OVERDUE", "CRITICAL (<24h)", "APPROACHING (<72h)"
+    bool isOverdue = false;
+};
+
+struct EmailConfig {
+    std::string recipientEmail = "aditya.kale@example.com";
+    std::string smtpServer = "smtp.gmail.com";
+    int smtpPort = 587;
+    std::string smtpUser = "";
+    std::string smtpPassword = "";
+    bool simulationMode = true; // Safe enterprise simulation mode with desktop notifications & logs
+};
+
+struct AlertLogRecord {
+    std::string timestamp;
+    std::string alertType;
+    int taskId;
+    std::string recipient;
+    std::string status;
+    std::string message;
+};
+
+class AlertService {
+public:
+    static std::vector<DeadlineAlert> checkDeadlines(const std::vector<Task>& tasks, TimePoint now);
+    static bool sendEmailAlert(const EmailConfig& config, const DeadlineAlert& alert, std::string* errorOut = nullptr);
+    static int broadcastAllAlerts(const EmailConfig& config, const std::vector<DeadlineAlert>& alerts, std::string* statusOut = nullptr);
+    static void sendDesktopNotification(const std::string& title, const std::string& message);
+    static void logAlert(const AlertLogRecord& record);
+    static std::vector<AlertLogRecord> loadAlertLogs();
+};
+
+// ============================================================================
+// SECTION 7: HUMAN-CENTRIC TERMINAL UI
 // ============================================================================
 
 namespace ansi {
@@ -374,7 +416,7 @@ public:
 };
 
 // ============================================================================
-// SECTION 7: RAYLIB GRAPHICAL USER INTERFACE (JarvisGUI)
+// SECTION 8: RAYLIB GRAPHICAL USER INTERFACE (JarvisGUI)
 // ============================================================================
 
 class JarvisGUI {
