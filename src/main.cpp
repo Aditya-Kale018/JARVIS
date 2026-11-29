@@ -42,6 +42,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <unistd.h>
 #include <unordered_set>
 
 namespace jarvis {
@@ -1808,6 +1809,137 @@ int AlertService::broadcastAllAlerts(const EmailConfig& config, const std::vecto
 }
 
 // ============================================================================
+// SECTION 6B: REALTIME TELEMETRY & INDIRECT SENSOR INFERENCE ENGINE
+// ============================================================================
+
+SystemTelemetry TelemetryService::sample(int urgentDeadlineCount, int overdueCount, double sessionMinutes) {
+    SystemTelemetry t;
+
+    // 1. Hardware Battery State via macOS pmset
+#ifdef __APPLE__
+    FILE* pipe = popen("pmset -g batt 2>/dev/null", "r");
+    if (pipe) {
+        char buffer[256];
+        std::string result;
+        while (fgets(buffer, sizeof(buffer), pipe) != nullptr) {
+            result += buffer;
+        }
+        pclose(pipe);
+
+        if (result.find("Battery Power") != std::string::npos) {
+            t.onBattery = true;
+            t.batterySource = "Battery Power";
+        } else if (result.find("AC Power") != std::string::npos) {
+            t.isCharging = true;
+            t.batterySource = "AC Adapter";
+        }
+
+        size_t pctPos = result.find('%');
+        if (pctPos != std::string::npos && pctPos > 0) {
+            size_t start = pctPos - 1;
+            while (start > 0 && isdigit(result[start - 1])) start--;
+            try {
+                t.batteryPercent = std::clamp(std::stoi(result.substr(start, pctPos - start)), 1, 100);
+            } catch (...) {}
+        }
+
+        size_t remPos = result.find("remaining");
+        if (remPos != std::string::npos) {
+            size_t colonPos = result.rfind(':', remPos);
+            if (colonPos != std::string::npos && colonPos >= 2) {
+                try {
+                    int h = std::stoi(result.substr(colonPos - 2, 2));
+                    int m = std::stoi(result.substr(colonPos + 1, 2));
+                    t.batteryMinutesLeft = h * 60 + m;
+                } catch (...) {}
+            }
+        }
+    }
+#endif
+
+    // 2. System CPU Load Average (POSIX getloadavg)
+    double load[3] = { 0.0, 0.0, 0.0 };
+    if (getloadavg(load, 3) != -1) {
+        t.cpuLoad1m = load[0];
+    }
+
+    // 3. Circadian Energy Modeling (Time of Day & Session Fatigue)
+    std::time_t now = std::time(nullptr);
+    std::tm tmv{};
+#if defined(_WIN32)
+    localtime_s(&tmv, &now);
+#else
+    localtime_r(&now, &tmv);
+#endif
+    double hour = tmv.tm_hour + (tmv.tm_min / 60.0);
+
+    double baseEnergy = 80.0;
+    if (hour >= 8.0 && hour < 12.0) {
+        baseEnergy = 88.0 + (hour - 8.0) * 1.5;
+        t.energyBasis = "Circadian Peak (Morning Window)";
+    } else if (hour >= 12.0 && hour < 14.0) {
+        baseEnergy = 72.0 - (hour - 12.0) * 4.0;
+        t.energyBasis = "Circadian Post-Lunch Dip";
+    } else if (hour >= 14.0 && hour < 18.0) {
+        baseEnergy = 78.0 + (hour - 14.0) * 1.0;
+        t.energyBasis = "Circadian Afternoon Focus";
+    } else if (hour >= 18.0 && hour < 22.0) {
+        baseEnergy = 70.0 - (hour - 18.0) * 3.5;
+        t.energyBasis = "Circadian Evening Wind-down";
+    } else {
+        baseEnergy = 45.0 - (hour < 8.0 ? (8.0 - hour) * 3.0 : (hour - 22.0) * 5.0);
+        t.energyBasis = "Circadian Night / Sleep Deprivation";
+    }
+
+    // Deduct fatigue from active continuous session
+    double sessionFatigue = std::min(25.0, (sessionMinutes / 45.0) * 6.0);
+    baseEnergy -= sessionFatigue;
+
+    // Battery anxiety factor if discharging and below 20%
+    if (t.onBattery && t.batteryPercent < 20) {
+        baseEnergy -= 12.0;
+    }
+    t.inferredEnergy = std::clamp(static_cast<int>(std::round(baseEnergy)), 10, 100);
+
+    // 4. Indirect Cognitive Stress Modeling
+    // Inferred from: Acute deadline pressure + Overdue penalty + CPU system load + Session strain
+    double stress = 15.0; // Baseline calm
+    stress += overdueCount * 25.0;       // Overdue tasks spike acute stress
+    stress += urgentDeadlineCount * 12.0; // Deadlines <24h add pressure
+
+    if (t.cpuLoad1m > 2.0) {
+        stress += std::min(22.0, (t.cpuLoad1m - 2.0) * 5.0); // System load stress
+    }
+
+    if (t.onBattery && t.batteryPercent <= 20) {
+        stress += (20 - t.batteryPercent) * 1.2;
+    }
+
+    stress += std::min(20.0, (sessionMinutes / 60.0) * 8.0);
+    t.inferredStress = std::clamp(static_cast<int>(std::round(stress)), 5, 95);
+
+    std::ostringstream ss;
+    ss << urgentDeadlineCount << " urgent deadlines, " 
+       << std::fixed << std::setprecision(1) << t.cpuLoad1m << " CPU load, "
+       << static_cast<int>(sessionMinutes) << "m session";
+    t.stressBasis = ss.str();
+
+    // 5. Inferred Available Focus Window
+    int focus = 90;
+    if (t.inferredEnergy > 80 && t.inferredStress < 40) {
+        focus = 120;
+    } else if (t.inferredEnergy < 50 || t.inferredStress > 65) {
+        focus = 45;
+    }
+    if (t.onBattery && t.batteryMinutesLeft > 0 && t.batteryMinutesLeft < focus) {
+        focus = t.batteryMinutesLeft;
+    }
+    t.inferredFocusWindow = focus;
+
+    return t;
+}
+
+// ============================================================================
 // SECTION 8: RAYLIB GRAPHICAL USER INTERFACE (JarvisGUI)
 // High-Definition Typography, Soft Depth Shadows & Modern SaaS Design
 // ============================================================================
@@ -2105,7 +2237,36 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
     float autoAlertToastTimer = 0.0f;     // Toast expiration countdown
     int autoAlertTotalFired = 0;          // Total automated alerts triggered
 
+    // Realtime Indirect Telemetry Engine (Hardware, OS & Contextual Sensing)
+    bool autoTelemetryEnabled = true;     // Automatically infer battery, energy, stress, focus window
+    double lastTelemetrySampleTime = 0.0;
+    const double telemetryInterval = 3.0; // Sample hardware every 3 seconds
+    double sessionStartTime = GetTime();
+    SystemTelemetry liveTelemetry = TelemetryService::sample(0, 0, 0.0);
+
     while (!WindowShouldClose()) {
+        // Realtime Hardware & Contextual Telemetry Sampling
+        double curTimeSec = GetTime();
+        double activeSessionMinutes = (curTimeSec - sessionStartTime) / 60.0;
+
+        auto preAlerts = AlertService::checkDeadlines(storage.tasks(), userState.currentTime());
+        int preUrgent = 0, preOverdue = 0;
+        for (const auto& a : preAlerts) {
+            if (a.isOverdue) preOverdue++;
+            else if (a.hoursLeft <= 24) preUrgent++;
+        }
+
+        if (autoTelemetryEnabled && (curTimeSec - lastTelemetrySampleTime >= telemetryInterval || frameCounter == 1)) {
+            lastTelemetrySampleTime = curTimeSec;
+            liveTelemetry = TelemetryService::sample(preUrgent, preOverdue, activeSessionMinutes);
+
+            // Automatically synchronize inferred metrics into UserState
+            userState.setBatteryPercent(liveTelemetry.batteryPercent);
+            userState.setEnergy(liveTelemetry.inferredEnergy);
+            userState.setStress(liveTelemetry.inferredStress);
+            userState.setAvailableTime(liveTelemetry.inferredFocusWindow);
+        }
+
         TimePoint now = userState.currentTime();
         Recommendation rec = engine.evaluate(storage.tasks(), userState);
         WorkloadReport workload = engine.analyzeWorkload(storage.tasks(), userState);
@@ -2129,7 +2290,7 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
         // ====================================================================
         // AUTONOMOUS ALERT ENGINE (SELF-TRIGGERING DEADLINE MONITOR)
         // ====================================================================
-        double curTimeSec = GetTime();
+        /* curTimeSec already sampled */
         if (autoAlertEnabled && (curTimeSec - lastAutoScanTime >= autoScanInterval || frameCounter == 5)) {
             lastAutoScanTime = curTimeSec;
             for (const auto& alert : deadlineAlerts) {
@@ -2314,66 +2475,114 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
         }
 
         // ====================================================================
-        // LEFT SIDEBAR: BIOMETRIC & OPERATIONAL STATE CONTROLS
+        // LEFT SIDEBAR: REALTIME TELEMETRY & INDIRECT CONTEXT SENSORS
         // ====================================================================
         Rectangle sideRec = { 20.0f, 106.0f, 290.0f, 760.0f };
         gui::DrawCard(sideRec, gui::CARD_BG, gui::CARD_BORDER, 0.035f, true);
 
-        gui::DrawTextBold("BIOMETRICS & CONTROLS", 34, 122, 13.0f, gui::BRAND_INDIGO);
-        gui::DrawTextRegular("Live stamina & operational telemetry", 34, 138, 10.5f, gui::TEXT_MUTED);
-        DrawLine(34, 154, 290, 154, gui::CARD_BORDER);
+        gui::DrawTextBold("AUTONOMOUS TELEMETRY", 34, 120, 13.0f, gui::BRAND_INDIGO);
+        gui::DrawTextRegular("Indirect real-time hardware & state sensing", 34, 136, 10.5f, gui::TEXT_MUTED);
+        DrawLine(34, 150, 290, 150, gui::CARD_BORDER);
+
+        // Sensor Mode Switcher (Auto-Infer vs Manual Override)
+        Rectangle modeBtn = { 34.0f, 158.0f, 262.0f, 26.0f };
+        std::string modeLabel = autoTelemetryEnabled ? "Telemetry: [AUTO-INFER ON]" : "Telemetry: [MANUAL OVERRIDE]";
+        if (gui::DrawButton(modeBtn, modeLabel.c_str(), false, autoTelemetryEnabled ? gui::COLOR_GREEN_BG : gui::SUBPANEL_BG, autoTelemetryEnabled ? gui::COLOR_GREEN : gui::TEXT_SECONDARY, 10.5f)) {
+            autoTelemetryEnabled = !autoTelemetryEnabled;
+            statusNotice = autoTelemetryEnabled ? "Auto-Infer Enabled: Taking real-time inputs from hardware & context." : "Manual Override Enabled: Sliders unlocked.";
+        }
 
         int curEnergy = userState.energy();
         int curStress = userState.stress();
         int curTime = userState.availableTime();
         int curBattery = userState.batteryPercent();
 
-        // Stamina slider
-        Rectangle s1 = { 36.0f, 180.0f, 250.0f, 8.0f };
-        Color energyColor = curEnergy >= 65 ? gui::COLOR_GREEN : (curEnergy >= 35 ? gui::COLOR_AMBER : gui::COLOR_RED);
-        gui::DrawSlider(s1, curEnergy, 0, 100, "Energy Stamina", "%", energyColor);
-        userState.setEnergy(curEnergy);
-
-        // Stress slider
-        Rectangle s2 = { 36.0f, 226.0f, 250.0f, 8.0f };
-        Color stressColor = curStress <= 35 ? gui::COLOR_GREEN : (curStress <= 65 ? gui::COLOR_AMBER : gui::COLOR_RED);
-        gui::DrawSlider(s2, curStress, 0, 100, "Cognitive Stress", "%", stressColor);
-        userState.setStress(curStress);
-
-        // Time slider
-        Rectangle s3 = { 36.0f, 272.0f, 250.0f, 8.0f };
-        gui::DrawSlider(s3, curTime, 15, 480, "Available Focus Window", " min", gui::BRAND_INDIGO);
-        userState.setAvailableTime(curTime);
-
-        // Battery slider
-        Rectangle s4 = { 36.0f, 318.0f, 250.0f, 8.0f };
+        // 1. Device Battery (Live macOS Hardware pmset)
+        Rectangle s4 = { 36.0f, 214.0f, 250.0f, 8.0f };
         Color batteryColor = curBattery >= 30 ? gui::COLOR_GREEN : gui::COLOR_RED;
-        gui::DrawSlider(s4, curBattery, 0, 100, "Device Battery", "%", batteryColor);
-        userState.setBatteryPercent(curBattery);
+        if (!autoTelemetryEnabled) {
+            gui::DrawSlider(s4, curBattery, 0, 100, "Hardware Battery", "%", batteryColor);
+            userState.setBatteryPercent(curBattery);
+        } else {
+            gui::DrawProgressBar(s4, static_cast<float>(curBattery), batteryColor);
+            gui::DrawTextBold("Hardware Battery", 36, 196, 12.0f, gui::TEXT_PRIMARY);
+            std::string battVal = std::to_string(curBattery) + "% (" + liveTelemetry.batterySource + ")";
+            gui::DrawTextBold(battVal.c_str(), 165, 196, 10.5f, batteryColor);
+            if (liveTelemetry.batteryMinutesLeft > 0) {
+                std::string timeRem = std::to_string(liveTelemetry.batteryMinutesLeft / 60) + "h " +
+                                      std::to_string(liveTelemetry.batteryMinutesLeft % 60) + "m remaining";
+                gui::DrawTextRegular(timeRem.c_str(), 36, 226, 9.5f, gui::TEXT_MUTED);
+            }
+        }
 
-        // Biometric Quick Actions
-        gui::DrawTextBold("QUICK STAMINA ADJUST", 36, 360, 11.0f, gui::TEXT_MUTED);
-        Rectangle b1 = { 36.0f, 378.0f, 120.0f, 28.0f };
-        if (gui::DrawButton(b1, "+15m Coffee Break", false, gui::SUBPANEL_BG, gui::TEXT_PRIMARY, 10.5f, true)) {
+        // 2. Cognitive Stress (Inferred from deadlines + CPU load + session)
+        Rectangle s2 = { 36.0f, 268.0f, 250.0f, 8.0f };
+        Color stressColor = curStress <= 35 ? gui::COLOR_GREEN : (curStress <= 65 ? gui::COLOR_AMBER : gui::COLOR_RED);
+        if (!autoTelemetryEnabled) {
+            gui::DrawSlider(s2, curStress, 0, 100, "Cognitive Stress", "%", stressColor);
+            userState.setStress(curStress);
+        } else {
+            gui::DrawProgressBar(s2, static_cast<float>(curStress), stressColor);
+            gui::DrawTextBold("Inferred Stress", 36, 250, 12.0f, gui::TEXT_PRIMARY);
+            gui::DrawTextBold((std::to_string(curStress) + "%").c_str(), 250, 250, 11.0f, stressColor);
+            std::string sDesc = liveTelemetry.stressBasis;
+            if (sDesc.size() > 36) sDesc = sDesc.substr(0, 34) + "...";
+            gui::DrawTextRegular(sDesc.c_str(), 36, 280, 9.5f, gui::TEXT_MUTED);
+        }
+
+        // 3. Energy Stamina (Circadian rhythm & continuous session fatigue)
+        Rectangle s1 = { 36.0f, 322.0f, 250.0f, 8.0f };
+        Color energyColor = curEnergy >= 65 ? gui::COLOR_GREEN : (curEnergy >= 35 ? gui::COLOR_AMBER : gui::COLOR_RED);
+        if (!autoTelemetryEnabled) {
+            gui::DrawSlider(s1, curEnergy, 0, 100, "Energy Stamina", "%", energyColor);
+            userState.setEnergy(curEnergy);
+        } else {
+            gui::DrawProgressBar(s1, static_cast<float>(curEnergy), energyColor);
+            gui::DrawTextBold("Inferred Energy", 36, 304, 12.0f, gui::TEXT_PRIMARY);
+            gui::DrawTextBold((std::to_string(curEnergy) + "%").c_str(), 250, 304, 11.0f, energyColor);
+            gui::DrawTextRegular(liveTelemetry.energyBasis.c_str(), 36, 334, 9.5f, gui::TEXT_MUTED);
+        }
+
+        // 4. Focus Window (Ultradian rhythm block constrained by battery / schedule)
+        Rectangle s3 = { 36.0f, 376.0f, 250.0f, 8.0f };
+        if (!autoTelemetryEnabled) {
+            gui::DrawSlider(s3, curTime, 15, 480, "Available Focus Window", " min", gui::BRAND_INDIGO);
+            userState.setAvailableTime(curTime);
+        } else {
+            gui::DrawProgressBar(s3, static_cast<float>(std::clamp(curTime * 100.0f / 240.0f, 0.0f, 100.0f)), gui::BRAND_INDIGO);
+            gui::DrawTextBold("Available Focus", 36, 358, 12.0f, gui::TEXT_PRIMARY);
+            gui::DrawTextBold((std::to_string(curTime) + " min").c_str(), 230, 358, 11.0f, gui::BRAND_INDIGO);
+            std::string fDesc = "Ultradian cycle (session: " + std::to_string(static_cast<int>(activeSessionMinutes)) + "m)";
+            gui::DrawTextRegular(fDesc.c_str(), 36, 388, 9.5f, gui::TEXT_MUTED);
+        }
+
+        // Telemetry Rescan Action Button
+        Rectangle rescanBtn = { 34.0f, 408.0f, 262.0f, 24.0f };
+        if (gui::DrawButton(rescanBtn, "Rescan Hardware Sensors Now", false, gui::SUBPANEL_BG, gui::BRAND_INDIGO, 10.5f, true)) {
+            liveTelemetry = TelemetryService::sample(overdueCount + criticalCount, overdueCount, activeSessionMinutes);
+            userState.setBatteryPercent(liveTelemetry.batteryPercent);
+            userState.setEnergy(liveTelemetry.inferredEnergy);
+            userState.setStress(liveTelemetry.inferredStress);
+            userState.setAvailableTime(liveTelemetry.inferredFocusWindow);
+            statusNotice = "Hardware telemetry rescanned: Battery " + std::to_string(liveTelemetry.batteryPercent) +
+                           "%, Load " + std::to_string(static_cast<int>(liveTelemetry.cpuLoad1m * 10) / 10.0);
+        }
+
+        // Biometric Interventions
+        gui::DrawTextBold("BIOMETRIC INTERVENTIONS", 36, 442, 10.5f, gui::TEXT_MUTED);
+        Rectangle b1 = { 36.0f, 458.0f, 126.0f, 28.0f };
+        if (gui::DrawButton(b1, "+15m Break", false, gui::SUBPANEL_BG, gui::TEXT_PRIMARY, 10.5f, true)) {
             userState.setEnergy(std::min(100, userState.energy() + 15));
             userState.setStress(std::max(0, userState.stress() - 10));
+            sessionStartTime += 15.0 * 60.0;
             statusNotice = "Logged 15m break. Stamina replenished (+15%).";
         }
 
-        Rectangle b2 = { 166.0f, 378.0f, 120.0f, 28.0f };
-        if (gui::DrawButton(b2, "+Deep Work Session", false, gui::SUBPANEL_BG, gui::TEXT_PRIMARY, 10.5f, true)) {
+        Rectangle b2 = { 170.0f, 458.0f, 126.0f, 28.0f };
+        if (gui::DrawButton(b2, "+Deep Focus", false, gui::SUBPANEL_BG, gui::TEXT_PRIMARY, 10.5f, true)) {
             userState.setEnergy(std::max(10, userState.energy() - 15));
             userState.setStress(std::min(100, userState.stress() + 10));
             statusNotice = "Logged deep focus session (energy depleted, stress elevated).";
-        }
-
-        Rectangle b3 = { 36.0f, 412.0f, 250.0f, 26.0f };
-        if (gui::DrawButton(b3, "Reset Biometrics to Optimal", false, gui::SUBPANEL_BG, gui::TEXT_SECONDARY, 11.0f)) {
-            userState.setEnergy(85);
-            userState.setStress(15);
-            userState.setAvailableTime(120);
-            userState.setBatteryPercent(95);
-            statusNotice = "Biometrics restored to optimal baseline.";
         }
 
         // Burnout Risk Card (Nested inside sidebar with ambient elevation)

@@ -371,6 +371,25 @@ public:
     static std::vector<AlertLogRecord> loadAlertLogs();
 };
 
+struct SystemTelemetry {
+    int batteryPercent = 100;
+    bool isCharging = false;
+    bool onBattery = false;
+    int batteryMinutesLeft = -1;
+    double cpuLoad1m = 0.0;
+    int inferredEnergy = 80;
+    int inferredStress = 20;
+    int inferredFocusWindow = 120;
+    std::string batterySource = "AC Adapter";
+    std::string stressBasis = "";
+    std::string energyBasis = "";
+};
+
+class TelemetryService {
+public:
+    static SystemTelemetry sample(int urgentDeadlineCount, int overdueCount, double sessionMinutes);
+};
+
 // ============================================================================
 // SECTION 7: HUMAN-CENTRIC TERMINAL UI
 // ============================================================================
