@@ -333,17 +333,17 @@ public:
 // SECTION 6: HUMAN-CENTRIC TERMINAL UI
 // ============================================================================
 
-namespace color {
+namespace ansi {
     const std::string RESET   = "\033[0m";
     const std::string BOLD    = "\033[1m";
     const std::string DIM     = "\033[90m";
-    const std::string RED     = "\033[31m";
-    const std::string GREEN   = "\033[32m";
-    const std::string YELLOW  = "\033[33m";
-    const std::string BLUE    = "\033[34m";
-    const std::string MAGENTA = "\033[35m";
-    const std::string CYAN    = "\033[36m";
-    const std::string WHITE   = "\033[37m";
+    const std::string C_RED   = "\033[31m";
+    const std::string C_GREEN = "\033[32m";
+    const std::string C_YELLOW= "\033[33m";
+    const std::string C_BLUE  = "\033[34m";
+    const std::string C_MAGENTA= "\033[35m";
+    const std::string C_CYAN  = "\033[36m";
+    const std::string C_WHITE = "\033[37m";
 }
 
 class UI {
@@ -371,6 +371,15 @@ public:
     static std::string readString(const std::string& prompt, bool allowEmpty = false);
     static std::optional<TimePoint> readDate(const std::string& prompt);
     static bool confirm(const std::string& prompt);
+};
+
+// ============================================================================
+// SECTION 7: RAYLIB GRAPHICAL USER INTERFACE (JarvisGUI)
+// ============================================================================
+
+class JarvisGUI {
+public:
+    static void run(Storage& storage, UserState& userState, DecisionEngine& engine, bool testMode = false, int initialTab = 0);
 };
 
 } // namespace jarvis

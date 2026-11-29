@@ -4,6 +4,10 @@
 
 ---
 
+![J.A.R.V.I.S. GUI Dashboard](data/gui_preview.png)
+
+---
+
 ## 🎯 The Real Problem JARVIS Solves
 
 Students and engineers don't struggle because they lack to-do list apps; they struggle because of **decision paralysis, cognitive overload, and burnout**:
@@ -16,65 +20,79 @@ Students and engineers don't struggle because they lack to-do list apps; they st
 
 ---
 
+## 🎨 Dual User Interface: Raylib GUI + Terminal TUI
+
+JARVIS features a **hardware-accelerated sci-fi GUI** built using **Raylib 6.2**, alongside a fallback **Human-Centric Terminal User Interface**:
+
+### ⚡ Raylib GUI Features
+* **Decision HUD (Tab 0):** Hero card displaying the #1 Optimal Action with priority pills, risk level, decision score (0-100), empathy rationale, 6-factor evaluation matrix, and runner-up alternatives.
+* **Live Biometrics Sidebar:** Drag-and-drop sliders for Cognitive Energy (%), Stress (%), Focus Minutes, and Battery level that recompute recommendations live on every frame.
+* **Workload Capacity Gauge:** Visual progress bar highlighting normal vs overloaded schedule ratios.
+* **Task Management Hub (Tab 1):** Full interactive inventory with inline task creation modal, category & priority selector chips, complete toggle, and deletion.
+* **What-If Scenario Simulator (Tab 2):** Real-time counterfactual exploration:
+  1. *Rest & Recovery:* Hypothetical stamina restoration.
+  2. *Deadline Postponement:* Simulates delaying task deadlines to relieve crunch.
+  3. *Sprint Completion:* Models completing a task first and identifies follow-up steps.
+* **Bottleneck & Deadlock Detector (Tab 3):** Identifies circular dependency deadlocks and prerequisite blockers.
+* **Decision Audit Log (Tab 4):** Persistent historical decision trail with timestamps and risk ratings.
+
+---
+
 ## 🏗️ Clean 2-File Architecture
 
-The entire codebase is structured into **exactly two core files** — one header (`.hpp`) and one implementation (`.cpp`), making it clean, easy to read, and effortless to demonstrate in viva/interviews:
+The entire codebase is structured into **exactly two core files** — one header (`.hpp`) and one implementation (`.cpp`), keeping the architecture clean and simple to explain during viva/interviews:
 
 ```
 JARVIS/
-├── CMakeLists.txt        # Minimal build script
+├── CMakeLists.txt        # Automated build configuration (finds Raylib & system frameworks)
 ├── README.md             # Project overview & documentation
 ├── data/                 # Persistent storage
 │   ├── tasks.csv         # Task records with dependencies & categories
-│   └── history.csv       # Past decision audit log
+│   ├── history.csv       # Past decision audit log
+│   └── gui_preview.png   # Dashboard preview
 └── src/
     ├── jarvis.hpp        # Unified declarations, enums, structs & class interfaces
-    └── main.cpp          # Full implementations, algorithms, JarvisApp & main()
+    └── main.cpp          # Full implementations, algorithms, JarvisGUI, JarvisApp & main()
 ```
-
-### Module Organization (inside `jarvis.hpp` & `main.cpp`)
-Both files are clearly divided into 7 logical sections:
-1. **User State:** Cognitive energy, stress levels, available focus minutes, hardware battery
-2. **Task Model:** Encapsulated task attributes, validations, and custom stream operators (`<<`, `==`)
-3. **Decision Rules (Polymorphism):** Pure virtual `Rule` base interface and 7 concrete rule subclasses
-4. **Decision Engine & What-If Simulator:** Multi-factor scoring, tie-breaking, conflict detection, and counterfactual scenario modeling
-5. **Persistence Manager:** CSV file read/write, history logging, and CRUD operations
-6. **Human-Centric UI:** Empathy greeting banners, ANSI visual progress meters, and screen transitions
-7. **Application Orchestrator:** `JarvisApp` controller with menu navigation and `main()`
 
 ---
 
 ## 🧠 Core OOP Concepts Demonstrated
 
 1. **Encapsulation:**
-   - `Task` and `UserState` hide private data members behind range-validated accessors and mutators (`std::clamp` range enforcement).
+   - `Task` and `UserState` hide private state variables behind range-validated accessors and mutators (`std::clamp` range enforcement).
 2. **Abstraction:**
-   - Pure virtual base class `Rule` with `virtual RuleResult evaluate(...) const = 0` creates a strict contract for all decision policies.
+   - Pure virtual base class `Rule` with `virtual RuleResult evaluate(...) const = 0` creates a strict contract for all scoring logic.
 3. **Inheritance & Runtime Polymorphism:**
    - 7 distinct rule subclasses (`DeadlineRule`, `PriorityRule`, `EnergyRule`, `TimeRule`, `BatteryRule`, `EmergencyRule`, `DependencyRule`) inherit from `Rule` and are evaluated dynamically via `std::vector<std::unique_ptr<Rule>>`.
 4. **Composition:**
-   - `JarvisApp` coordinates `Storage`, `UserState`, and `DecisionEngine`.
+   - `JarvisApp` and `JarvisGUI` coordinate `Storage`, `UserState`, and `DecisionEngine`.
    - `Storage` manages the collection of `Task` objects.
 5. **Operator Overloading:**
-   - `operator<<` for formatted console printing and `operator==` for identity comparison.
-6. **Advanced Algorithms:**
-   - **Graph Cycle Detection:** Depth-First Search (DFS) on prerequisite dependency chains to prevent deadlock loops.
-   - **Multi-Factor Scoring & Tie Breaking:** Weighted urgency, priority, stamina, and feasibility scoring.
+   - Custom `operator<<` for stream formatting and `operator==` for task identity.
+6. **Graph Algorithms:**
+   - **DFS Cycle Detection:** Depth-First Search on task prerequisite chains to catch circular deadlocks before scheduling.
 
 ---
 
 ## 🚀 How to Build & Run
 
-### Direct Single Command (Instant)
+### Prerequisites
+* C++17 compatible compiler (`clang++` or `g++`)
+* Raylib (installed via Homebrew: `brew install raylib`)
+
+### Build with CMake
 ```bash
-clang++ -std=c++17 src/main.cpp -Isrc -o jarvis
-./jarvis
+cmake -B build
+cmake --build build
 ```
 
-### Or Using CMake
+### Launch High-Tech GUI Mode (Default)
 ```bash
-mkdir -p build && cd build
-cmake ..
-cmake --build .
-./jarvis
+./build/jarvis
+```
+
+### Launch Interactive Terminal CLI Mode
+```bash
+./build/jarvis --cli
 ```
