@@ -39,6 +39,7 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
@@ -1845,8 +1846,10 @@ const Color COLOR_SKY_BG     = { 240, 249, 255, 255 }; // #F0F9FF Soft Sky
 
 // Font Manager for High-Resolution Vector Typography
 struct FontManager {
-    Font regular{};
-    Font bold{};
+    Font regularSm{};  // Crisp 24px base for small body text (10px - 15px)
+    Font regularLg{};  // Crisp 44px base for titles/headers (>15px)
+    Font boldSm{};     // Crisp 26px base for small bold text (10px - 15px)
+    Font boldLg{};     // Crisp 48px base for headers/KPIs (>15px)
     bool loaded = false;
 };
 
@@ -1876,17 +1879,33 @@ void InitFonts() {
     }
 
     if (!regPath.empty()) {
-        gFonts.regular = LoadFontEx(regPath.c_str(), 48, nullptr, 250);
-        SetTextureFilter(gFonts.regular.texture, TEXTURE_FILTER_BILINEAR);
+        // Load small font (24px) with Mipmaps and Trilinear filtering for zero blockiness on small text
+        gFonts.regularSm = LoadFontEx(regPath.c_str(), 24, nullptr, 250);
+        GenTextureMipmaps(&gFonts.regularSm.texture);
+        SetTextureFilter(gFonts.regularSm.texture, TEXTURE_FILTER_TRILINEAR);
+
+        // Load large font (44px) with Mipmaps and Trilinear filtering for smooth titles
+        gFonts.regularLg = LoadFontEx(regPath.c_str(), 44, nullptr, 250);
+        GenTextureMipmaps(&gFonts.regularLg.texture);
+        SetTextureFilter(gFonts.regularLg.texture, TEXTURE_FILTER_TRILINEAR);
     } else {
-        gFonts.regular = GetFontDefault();
+        gFonts.regularSm = GetFontDefault();
+        gFonts.regularLg = GetFontDefault();
     }
 
     if (!bldPath.empty()) {
-        gFonts.bold = LoadFontEx(bldPath.c_str(), 64, nullptr, 250);
-        SetTextureFilter(gFonts.bold.texture, TEXTURE_FILTER_BILINEAR);
+        // Load small bold font (26px) with Mipmaps & Trilinear
+        gFonts.boldSm = LoadFontEx(bldPath.c_str(), 26, nullptr, 250);
+        GenTextureMipmaps(&gFonts.boldSm.texture);
+        SetTextureFilter(gFonts.boldSm.texture, TEXTURE_FILTER_TRILINEAR);
+
+        // Load large bold font (48px) with Mipmaps & Trilinear
+        gFonts.boldLg = LoadFontEx(bldPath.c_str(), 48, nullptr, 250);
+        GenTextureMipmaps(&gFonts.boldLg.texture);
+        SetTextureFilter(gFonts.boldLg.texture, TEXTURE_FILTER_TRILINEAR);
     } else {
-        gFonts.bold = gFonts.regular;
+        gFonts.boldSm = gFonts.regularSm;
+        gFonts.boldLg = gFonts.regularLg;
     }
 
     gFonts.loaded = true;
@@ -1894,38 +1913,44 @@ void InitFonts() {
 
 void UnloadFonts() {
     if (gFonts.loaded) {
-        if (gFonts.regular.texture.id != GetFontDefault().texture.id) UnloadFont(gFonts.regular);
-        if (gFonts.bold.texture.id != GetFontDefault().texture.id && gFonts.bold.texture.id != gFonts.regular.texture.id) UnloadFont(gFonts.bold);
+        if (gFonts.regularSm.texture.id != GetFontDefault().texture.id) UnloadFont(gFonts.regularSm);
+        if (gFonts.regularLg.texture.id != GetFontDefault().texture.id && gFonts.regularLg.texture.id != gFonts.regularSm.texture.id) UnloadFont(gFonts.regularLg);
+        if (gFonts.boldSm.texture.id != GetFontDefault().texture.id && gFonts.boldSm.texture.id != gFonts.regularSm.texture.id) UnloadFont(gFonts.boldSm);
+        if (gFonts.boldLg.texture.id != GetFontDefault().texture.id && gFonts.boldLg.texture.id != gFonts.regularLg.texture.id) UnloadFont(gFonts.boldLg);
         gFonts.loaded = false;
     }
 }
 
-void DrawTextRegular(const char* text, float x, float y, float fontSize, Color tint, float spacing = 0.5f) {
+void DrawTextRegular(const char* text, float x, float y, float fontSize, Color tint, float spacing = 0.4f) {
     if (gFonts.loaded) {
-        DrawTextEx(gFonts.regular, text, { x, y }, fontSize, spacing, tint);
+        const Font& f = (fontSize <= 15.0f) ? gFonts.regularSm : gFonts.regularLg;
+        DrawTextEx(f, text, { x, y }, fontSize, spacing, tint);
     } else {
         DrawText(text, static_cast<int>(x), static_cast<int>(y), static_cast<int>(fontSize), tint);
     }
 }
 
-void DrawTextBold(const char* text, float x, float y, float fontSize, Color tint, float spacing = 0.5f) {
+void DrawTextBold(const char* text, float x, float y, float fontSize, Color tint, float spacing = 0.4f) {
     if (gFonts.loaded) {
-        DrawTextEx(gFonts.bold, text, { x, y }, fontSize, spacing, tint);
+        const Font& f = (fontSize <= 15.0f) ? gFonts.boldSm : gFonts.boldLg;
+        DrawTextEx(f, text, { x, y }, fontSize, spacing, tint);
     } else {
         DrawText(text, static_cast<int>(x), static_cast<int>(y), static_cast<int>(fontSize), tint);
     }
 }
 
-float MeasureTextRegular(const char* text, float fontSize, float spacing = 0.5f) {
+float MeasureTextRegular(const char* text, float fontSize, float spacing = 0.4f) {
     if (gFonts.loaded) {
-        return MeasureTextEx(gFonts.regular, text, fontSize, spacing).x;
+        const Font& f = (fontSize <= 15.0f) ? gFonts.regularSm : gFonts.regularLg;
+        return MeasureTextEx(f, text, fontSize, spacing).x;
     }
     return static_cast<float>(MeasureText(text, static_cast<int>(fontSize)));
 }
 
-float MeasureTextBold(const char* text, float fontSize, float spacing = 0.5f) {
+float MeasureTextBold(const char* text, float fontSize, float spacing = 0.4f) {
     if (gFonts.loaded) {
-        return MeasureTextEx(gFonts.bold, text, fontSize, spacing).x;
+        const Font& f = (fontSize <= 15.0f) ? gFonts.boldSm : gFonts.boldLg;
+        return MeasureTextEx(f, text, fontSize, spacing).x;
     }
     return static_cast<float>(MeasureText(text, static_cast<int>(fontSize)));
 }
@@ -2026,8 +2051,8 @@ void DrawStatCard(Rectangle rec, const char* title, const char* valueStr, const 
 } // namespace gui
 
 void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engine, bool testMode, int initialTab) {
-    const int screenWidth = 1280;
-    const int screenHeight = 820;
+    const int screenWidth = 1440;
+    const int screenHeight = 900;
 
     SetConfigFlags(FLAG_MSAA_4X_HINT);
     InitWindow(screenWidth, screenHeight, "J.A.R.V.I.S. - Enterprise Decision & Alert System");
@@ -2071,6 +2096,15 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
     double simBurnoutRisk = 0.0;
     std::string simDescription = "Baseline state";
 
+    // Autonomous Alert Engine State (Self-triggering Background Daemon)
+    bool autoAlertEnabled = true;
+    double lastAutoScanTime = 0.0;
+    const double autoScanInterval = 30.0; // Automatically evaluate deadlines every 30 seconds
+    std::set<int> autoAlertedTaskIds;     // Prevent duplicate alert spamming in current session
+    std::string autoAlertToast = "";      // In-app animated alert notification banner
+    float autoAlertToastTimer = 0.0f;     // Toast expiration countdown
+    int autoAlertTotalFired = 0;          // Total automated alerts triggered
+
     while (!WindowShouldClose()) {
         TimePoint now = userState.currentTime();
         Recommendation rec = engine.evaluate(storage.tasks(), userState);
@@ -2090,6 +2124,54 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
             if (a.isOverdue) overdueCount++;
             else if (a.hoursLeft <= 24) criticalCount++;
             else if (a.hoursLeft <= 72) approachingCount++;
+        }
+
+        // ====================================================================
+        // AUTONOMOUS ALERT ENGINE (SELF-TRIGGERING DEADLINE MONITOR)
+        // ====================================================================
+        double curTimeSec = GetTime();
+        if (autoAlertEnabled && (curTimeSec - lastAutoScanTime >= autoScanInterval || frameCounter == 5)) {
+            lastAutoScanTime = curTimeSec;
+            for (const auto& alert : deadlineAlerts) {
+                // Automatically dispatch notifications for any Critical (<24h) or Overdue task
+                if ((alert.isOverdue || alert.hoursLeft <= 24) &&
+                    autoAlertedTaskIds.find(alert.taskId) == autoAlertedTaskIds.end()) {
+                    
+                    autoAlertedTaskIds.insert(alert.taskId);
+                    autoAlertTotalFired++;
+
+                    // 1. Dispatch Desktop Notification (macOS banner + Ping sound) & Email
+                    std::string err;
+                    AlertService::sendEmailAlert(emailConfig, alert, &err);
+
+                    // 2. Log autonomous dispatch
+                    std::ofstream logFile("data/alerts.log", std::ios::app);
+                    if (logFile.is_open()) {
+                        auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+                        std::tm tmv{};
+#if defined(_WIN32)
+                        localtime_s(&tmv, &now);
+#else
+                        localtime_r(&now, &tmv);
+#endif
+                        char buf[64];
+                        std::strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tmv);
+                        logFile << "[" << buf << "] [AUTONOMOUS_DAEMON] Task #" << alert.taskId 
+                                << " -> " << emailConfig.recipientEmail << ": AUTO-DISPATCHED (" 
+                                << alert.urgencyLevel << ") for \"" << alert.taskTitle << "\"\n";
+                    }
+
+                    // 3. Trigger In-App Autonomous Alert Banner Toast
+                    autoAlertToast = "[AUTO-ALERT] Desktop & Email notification sent for Task #" +
+                                     std::to_string(alert.taskId) + " (\"" + alert.taskTitle + "\")";
+                    autoAlertToastTimer = 7.0f;
+                    statusNotice = autoAlertToast;
+                }
+            }
+        }
+
+        if (autoAlertToastTimer > 0.0f) {
+            autoAlertToastTimer -= GetFrameTime();
         }
 
         // Handle keyboard input for active text fields
@@ -2196,6 +2278,11 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
                                     " task(s) require immediate action before deadline expiration!";
             gui::DrawTextBold(alertText.c_str(), 105, 69, 12.0f, gui::COLOR_RED);
 
+            // Autonomous Daemon Radar Status
+            int nextScanSec = std::max(0, static_cast<int>(autoScanInterval - (curTimeSec - lastAutoScanTime)));
+            std::string autoInfo = "[AUTO] Monitor Active (" + std::to_string(nextScanSec) + "s | Sent: " + std::to_string(autoAlertTotalFired) + ")";
+            gui::DrawTextBold(autoInfo.c_str(), screenWidth - 520.0f, 69.0f, 11.0f, gui::COLOR_RED);
+
             Rectangle bcastBtn = { screenWidth - 230.0f, 64.0f, 210.0f, 26.0f };
             if (gui::DrawButton(bcastBtn, "Broadcast Email & Desktop Alerts", false, gui::COLOR_RED, gui::TEXT_WHITE, 11.0f)) {
                 std::string res;
@@ -2229,7 +2316,7 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
         // ====================================================================
         // LEFT SIDEBAR: BIOMETRIC & OPERATIONAL STATE CONTROLS
         // ====================================================================
-        Rectangle sideRec = { 18.0f, 106.0f, 290.0f, 680.0f };
+        Rectangle sideRec = { 20.0f, 106.0f, 290.0f, 760.0f };
         gui::DrawCard(sideRec, gui::CARD_BG, gui::CARD_BORDER, 0.035f, true);
 
         gui::DrawTextBold("BIOMETRICS & CONTROLS", 34, 122, 13.0f, gui::BRAND_INDIGO);
@@ -2315,10 +2402,10 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
         // ====================================================================
         // MAIN CONTENT AREA (Tabbed)
         // ====================================================================
-        float mainX = 320.0f;
+        float mainX = 324.0f;
         float mainY = 106.0f;
-        float mainW = static_cast<float>(screenWidth) - mainX - 18.0f;
-        float mainH = 680.0f;
+        float mainW = static_cast<float>(screenWidth) - mainX - 20.0f;
+        float mainH = 760.0f;
 
         Vector2 mousePos = GetMousePosition();
 
@@ -3117,6 +3204,27 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
 
         std::string footerText = "J.A.R.V.I.S. Enterprise v2.4  |  Storage: data/  |  " + statusNotice;
         gui::DrawTextRegular(footerText.c_str(), 18, screenHeight - 17, 11.0f, gui::TEXT_SECONDARY);
+
+        // Autonomous Alert Floating Toast Notification
+        if (autoAlertToastTimer > 0.0f) {
+            float toastW = 740.0f;
+            float toastH = 46.0f;
+            Rectangle toastRec = { (screenWidth - toastW) / 2.0f, 66.0f, toastW, toastH };
+            
+            // Drop shadow
+            DrawRectangleRounded({ toastRec.x, toastRec.y + 4.0f, toastW, toastH }, 0.25f, 6, ColorAlpha({ 15, 23, 42, 255 }, 0.12f));
+            DrawRectangleRounded(toastRec, 0.25f, 6, gui::COLOR_RED);
+            DrawRectangleRoundedLinesEx(toastRec, 0.25f, 6, 1.5f, gui::TEXT_WHITE);
+
+            gui::DrawTextBold("[AUTONOMOUS DEADLINE DISPATCH]", toastRec.x + 16, toastRec.y + 8, 11.0f, gui::TEXT_WHITE);
+            gui::DrawTextRegular(autoAlertToast.c_str(), toastRec.x + 16, toastRec.y + 24, 11.5f, gui::TEXT_WHITE);
+
+            // Close button on toast
+            Rectangle closeToastBtn = { toastRec.x + toastRec.width - 28, toastRec.y + 12, 20, 20 };
+            if (gui::DrawButton(closeToastBtn, "x", false, ColorAlpha(gui::TEXT_WHITE, 0.2f), gui::TEXT_WHITE, 11.0f)) {
+                autoAlertToastTimer = 0.0f;
+            }
+        }
 
         EndDrawing();
 
