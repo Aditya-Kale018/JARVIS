@@ -1,1 +1,7 @@
 [2026-11-29 16:00:00] [SYSTEM_INIT] Task #0 -> aditya.kale@example.com: READY - J.A.R.V.I.S. Alert Dispatcher Initialized
+[2026-11-29 17:38:05] [EMAIL_ALERT] Task #1 -> aditya.kale@example.com: DELIVERED (SIMULATED) - CRITICAL (<24h) notification dispatched for "Prepare Operating Systems Presentation"
+[2026-11-29 17:38:05] [EMAIL_ALERT] Task #2 -> aditya.kale@example.com: DELIVERED (SIMULATED) - CRITICAL (<24h) notification dispatched for "Complete Data Structures Assignment"
+[2026-11-29 17:38:05] [EMAIL_ALERT] Task #3 -> aditya.kale@example.com: DELIVERED (SIMULATED) - APPROACHING (<72h) notification dispatched for "Gym Cardio Workout"
+[2026-11-29 17:38:07] [EMAIL_ALERT] Task #1 -> aditya.kale@example.com: DELIVERED (SIMULATED) - CRITICAL (<24h) notification dispatched for "Prepare Operating Systems Presentation"
+[2026-11-29 17:38:07] [EMAIL_ALERT] Task #2 -> aditya.kale@example.com: DELIVERED (SIMULATED) - CRITICAL (<24h) notification dispatched for "Complete Data Structures Assignment"
+[2026-11-29 17:38:07] [EMAIL_ALERT] Task #3 -> aditya.kale@example.com: DELIVERED (SIMULATED) - APPROACHING (<72h) notification dispatched for "Gym Cardio Workout"
