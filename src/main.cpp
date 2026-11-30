@@ -694,26 +694,26 @@ namespace gui {
         for (auto p : bPaths) if (std::filesystem::exists(p)) { bp = p; break; }
 
         if (!rp.empty()) {
-            fts.regSm = LoadFontEx(rp.c_str(), 24, nullptr, 250); GenTextureMipmaps(&fts.regSm.texture); SetTextureFilter(fts.regSm.texture, TEXTURE_FILTER_TRILINEAR);
-            fts.regLg = LoadFontEx(rp.c_str(), 44, nullptr, 250); GenTextureMipmaps(&fts.regLg.texture); SetTextureFilter(fts.regLg.texture, TEXTURE_FILTER_TRILINEAR);
+            fts.regSm = LoadFontEx(rp.c_str(), 18, nullptr, 250); SetTextureFilter(fts.regSm.texture, TEXTURE_FILTER_BILINEAR);
+            fts.regLg = LoadFontEx(rp.c_str(), 32, nullptr, 250); SetTextureFilter(fts.regLg.texture, TEXTURE_FILTER_BILINEAR);
         }
         if (!bp.empty()) {
-            fts.bldSm = LoadFontEx(bp.c_str(), 26, nullptr, 250); GenTextureMipmaps(&fts.bldSm.texture); SetTextureFilter(fts.bldSm.texture, TEXTURE_FILTER_TRILINEAR);
-            fts.bldLg = LoadFontEx(bp.c_str(), 48, nullptr, 250); GenTextureMipmaps(&fts.bldLg.texture); SetTextureFilter(fts.bldLg.texture, TEXTURE_FILTER_TRILINEAR);
+            fts.bldSm = LoadFontEx(bp.c_str(), 18, nullptr, 250); SetTextureFilter(fts.bldSm.texture, TEXTURE_FILTER_BILINEAR);
+            fts.bldLg = LoadFontEx(bp.c_str(), 32, nullptr, 250); SetTextureFilter(fts.bldLg.texture, TEXTURE_FILTER_BILINEAR);
         }
         fts.loaded = true;
     }
 
     void TextR(const char* t, float x, float y, float sz, Color col) {
-        if (fts.loaded) DrawTextEx(sz <= 15.0f ? fts.regSm : fts.regLg, t, { x, y }, sz, 0.4f, col);
+        if (fts.loaded) DrawTextEx(sz <= 18.0f ? fts.regSm : fts.regLg, t, { x, y }, sz, 0.2f, col);
         else DrawText(t, static_cast<int>(x), static_cast<int>(y), static_cast<int>(sz), col);
     }
     void TextB(const char* t, float x, float y, float sz, Color col) {
-        if (fts.loaded) DrawTextEx(sz <= 15.0f ? fts.bldSm : fts.bldLg, t, { x, y }, sz, 0.4f, col);
+        if (fts.loaded) DrawTextEx(sz <= 18.0f ? fts.bldSm : fts.bldLg, t, { x, y }, sz, 0.2f, col);
         else DrawText(t, static_cast<int>(x), static_cast<int>(y), static_cast<int>(sz), col);
     }
     float MeasureB(const char* t, float sz) {
-        return fts.loaded ? MeasureTextEx(sz <= 15.0f ? fts.bldSm : fts.bldLg, t, sz, 0.4f).x : MeasureText(t, static_cast<int>(sz));
+        return fts.loaded ? MeasureTextEx(sz <= 18.0f ? fts.bldSm : fts.bldLg, t, sz, 0.2f).x : MeasureText(t, static_cast<int>(sz));
     }
 
     void Card(Rectangle r, Color bg = CARD_BG, Color bdr = CARD_BORDER, float rnd = 0.035f, bool shd = true) {
@@ -753,7 +753,7 @@ namespace gui {
 }
 
 void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engine, bool testMode, int initialTab) {
-    const int W = 1440, H = 900;
+    const int W = 1560, H = 960;
     SetConfigFlags(FLAG_MSAA_4X_HINT);
     InitWindow(W, H, "J.A.R.V.I.S. - Autonomous Decision & Telemetry Platform");
     SetTargetFPS(60);
@@ -837,7 +837,7 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
         }
 
         // Left Sidebar: Realtime Telemetry
-        float sX = 20.0f, sY = 106.0f, sW = 290.0f, sH = 760.0f;
+        float sX = 20.0f, sY = 106.0f, sW = 290.0f, sH = H - sY - 34.0f;
         gui::Card({ sX, sY, sW, sH });
         gui::TextB("AUTONOMOUS TELEMETRY", sX + 14, sY + 14, 13.0f, gui::BRAND_INDIGO);
         gui::TextR("Indirect real-time hardware & state sensing", sX + 14, sY + 30, 10.5f, gui::TEXT_MUTED);
@@ -848,10 +848,10 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
         }
 
         auto DrawTelemRow = [&](float y, const char* label, int val, const char* sub, Color col, bool isTime = false) {
-            gui::TextB(label, sX + 16, y, 11.5f, gui::TEXT_PRIMARY);
-            gui::TextB((std::to_string(val) + (isTime ? " min" : "%")).c_str(), sX + sW - 70, y, 11.0f, col);
-            gui::Progress({ sX + 16, y + 18, sW - 32, 8.0f }, isTime ? (val * 100.0f / 240.0f) : static_cast<float>(val), col);
-            gui::TextR(sub, sX + 16, y + 30, 9.5f, gui::TEXT_MUTED);
+            gui::TextB(label, sX + 16, y, 12.0f, gui::TEXT_PRIMARY);
+            gui::TextB((std::to_string(val) + (isTime ? " min" : "%")).c_str(), sX + sW - 75, y, 12.0f, col);
+            gui::Progress({ sX + 16, y + 19, sW - 32, 8.0f }, isTime ? (val * 100.0f / 240.0f) : static_cast<float>(val), col);
+            gui::TextR(sub, sX + 16, y + 31, 10.5f, gui::TEXT_MUTED);
         };
 
         std::string bSub = (telem.batteryMinutesLeft > 0 ? (std::to_string(telem.batteryMinutesLeft / 60) + "h " + std::to_string(telem.batteryMinutesLeft % 60) + "m rem | " + telem.batterySource) : telem.batterySource);
@@ -890,7 +890,7 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
         gui::TextR(bRisk >= 70 ? "High strain detected! Schedule a break immediately." : (bRisk >= 40 ? "Moderate strain. Avoid consecutive heavy tasks." : "Energy optimal. Excellent window for complex work."), bBox.x + 12, bBox.y + 100, 10.0f, gui::TEXT_SECONDARY);
 
         // Main Content Area
-        float mX = 324.0f, mY = 106.0f, mW = W - mX - 20.0f, mH = 760.0f;
+        float mX = 324.0f, mY = 106.0f, mW = W - mX - 20.0f, mH = H - mY - 34.0f;
 
         if (tab == 0) { // Executive HUD
             float cW = (mW - 36.0f) / 4.0f;
@@ -967,12 +967,12 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
             gui::TextB("UPCOMING PRIORITY QUEUE", qRec.x + 20, qRec.y + 14, 12.0f, gui::BRAND_INDIGO);
 
             float ty = qRec.y + 42.0f;
-            gui::TextB("ID", mX + 24, ty, 11.0f, gui::TEXT_MUTED);
-            gui::TextB("TITLE", mX + 70, ty, 11.0f, gui::TEXT_MUTED);
-            gui::TextB("CATEGORY", mX + 460, ty, 11.0f, gui::TEXT_MUTED);
-            gui::TextB("PRIORITY", mX + 590, ty, 11.0f, gui::TEXT_MUTED);
-            gui::TextB("SCORE", mX + 710, ty, 11.0f, gui::TEXT_MUTED);
-            gui::TextB("ACTION", mX + 830, ty, 11.0f, gui::TEXT_MUTED);
+            gui::TextB("ID", mX + 24, ty, 11.5f, gui::TEXT_MUTED);
+            gui::TextB("TITLE", mX + 80, ty, 11.5f, gui::TEXT_MUTED);
+            gui::TextB("CATEGORY", mX + 540, ty, 11.5f, gui::TEXT_MUTED);
+            gui::TextB("PRIORITY", mX + 700, ty, 11.5f, gui::TEXT_MUTED);
+            gui::TextB("SCORE", mX + 840, ty, 11.5f, gui::TEXT_MUTED);
+            gui::TextB("ACTION", mX + 980, ty, 11.5f, gui::TEXT_MUTED);
             DrawLine(mX + 16, ty + 18, mX + mW - 16, ty + 18, gui::CARD_BORDER);
 
             ty += 26.0f;
@@ -980,14 +980,14 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
                 const auto& st = rec.alternatives[i];
                 Rectangle rowR = { mX + 14, ty, mW - 28, 28.0f };
                 if (CheckCollisionPointRec(mouse, rowR)) DrawRectangleRounded(rowR, 0.15f, 4, gui::HOVER_ROW);
-                gui::TextB(("#" + std::to_string(st.task->id())).c_str(), mX + 24, ty + 5, 11.0f, gui::BRAND_INDIGO);
-                std::string ttl = st.task->title(); if (ttl.size() > 45) ttl = ttl.substr(0, 42) + "...";
-                gui::TextB(ttl.c_str(), mX + 70, ty + 5, 12.0f, gui::TEXT_PRIMARY);
-                gui::TextR(toString(st.task->category()).c_str(), mX + 460, ty + 5, 11.0f, gui::TEXT_SECONDARY);
-                gui::Pill({ mX + 590, ty + 3, 65.0f, 20.0f }, toString(st.task->priority()).c_str(), st.task->priority() == Priority::HIGH ? gui::COLOR_RED_BG : gui::COLOR_AMBER_BG, st.task->priority() == Priority::HIGH ? gui::COLOR_RED : gui::COLOR_AMBER, 9.5f);
+                gui::TextB(("#" + std::to_string(st.task->id())).c_str(), mX + 24, ty + 5, 11.5f, gui::BRAND_INDIGO);
+                std::string ttl = st.task->title(); if (ttl.size() > 50) ttl = ttl.substr(0, 47) + "...";
+                gui::TextB(ttl.c_str(), mX + 80, ty + 5, 12.5f, gui::TEXT_PRIMARY);
+                gui::TextR(toString(st.task->category()).c_str(), mX + 540, ty + 5, 11.5f, gui::TEXT_SECONDARY);
+                gui::Pill({ mX + 700, ty + 3, 70.0f, 20.0f }, toString(st.task->priority()).c_str(), st.task->priority() == Priority::HIGH ? gui::COLOR_RED_BG : gui::COLOR_AMBER_BG, st.task->priority() == Priority::HIGH ? gui::COLOR_RED : gui::COLOR_AMBER, 10.0f);
                 std::ostringstream scs; scs << std::fixed << std::setprecision(1) << st.score;
-                gui::TextB(scs.str().c_str(), mX + 710, ty + 5, 11.5f, gui::COLOR_GREEN);
-                if (gui::Button({ mX + 830, ty + 2, 75.0f, 22.0f }, "Complete", false, gui::SUBPANEL_BG, gui::BRAND_INDIGO, 10.5f)) {
+                gui::TextB(scs.str().c_str(), mX + 840, ty + 5, 12.0f, gui::COLOR_GREEN);
+                if (gui::Button({ mX + 980, ty + 2, 85.0f, 22.0f }, "Complete", false, gui::SUBPANEL_BG, gui::BRAND_INDIGO, 11.0f)) {
                     storage.toggleComplete(st.task->id());
                 }
                 ty += 32.0f;
@@ -1001,28 +1001,28 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
                 notice = "Created new task milestone.";
             }
             float ty = mY + 64.0f;
-            gui::TextB("ID", mX + 24, ty, 11.0f, gui::TEXT_MUTED);
-            gui::TextB("TITLE", mX + 70, ty, 11.0f, gui::TEXT_MUTED);
-            gui::TextB("CATEGORY", mX + 440, ty, 11.0f, gui::TEXT_MUTED);
-            gui::TextB("PRIORITY", mX + 570, ty, 11.0f, gui::TEXT_MUTED);
-            gui::TextB("STATUS", mX + 680, ty, 11.0f, gui::TEXT_MUTED);
-            gui::TextB("ACTIONS", mX + 790, ty, 11.0f, gui::TEXT_MUTED);
+            gui::TextB("ID", mX + 24, ty, 11.5f, gui::TEXT_MUTED);
+            gui::TextB("TITLE", mX + 80, ty, 11.5f, gui::TEXT_MUTED);
+            gui::TextB("CATEGORY", mX + 520, ty, 11.5f, gui::TEXT_MUTED);
+            gui::TextB("PRIORITY", mX + 680, ty, 11.5f, gui::TEXT_MUTED);
+            gui::TextB("STATUS", mX + 810, ty, 11.5f, gui::TEXT_MUTED);
+            gui::TextB("ACTIONS", mX + 940, ty, 11.5f, gui::TEXT_MUTED);
             DrawLine(mX + 16, ty + 18, mX + mW - 16, ty + 18, gui::CARD_BORDER);
 
             ty += 26.0f;
             for (const auto& t : storage.tasks()) {
                 Rectangle rowR = { mX + 14, ty, mW - 28, 28.0f };
                 if (CheckCollisionPointRec(mouse, rowR)) DrawRectangleRounded(rowR, 0.15f, 4, gui::HOVER_ROW);
-                gui::TextB(("#" + std::to_string(t.id())).c_str(), mX + 24, ty + 5, 11.0f, gui::BRAND_INDIGO);
-                std::string ttl = t.title(); if (ttl.size() > 40) ttl = ttl.substr(0, 37) + "...";
-                gui::TextB(ttl.c_str(), mX + 70, ty + 5, 12.0f, gui::TEXT_PRIMARY);
-                gui::TextR(toString(t.category()).c_str(), mX + 440, ty + 5, 11.0f, gui::TEXT_SECONDARY);
-                gui::Pill({ mX + 570, ty + 3, 65.0f, 20.0f }, toString(t.priority()).c_str(), t.priority() == Priority::HIGH ? gui::COLOR_RED_BG : gui::COLOR_AMBER_BG, t.priority() == Priority::HIGH ? gui::COLOR_RED : gui::COLOR_AMBER, 9.5f);
-                gui::Pill({ mX + 680, ty + 3, 75.0f, 20.0f }, toString(t.status()).c_str(), t.status() == TaskStatus::COMPLETED ? gui::COLOR_GREEN_BG : gui::SUBPANEL_BG, t.status() == TaskStatus::COMPLETED ? gui::COLOR_GREEN : gui::TEXT_SECONDARY, 9.5f);
-                if (t.status() != TaskStatus::COMPLETED && gui::Button({ mX + 790, ty + 2, 60.0f, 22.0f }, "Done", false, gui::SUBPANEL_BG, gui::COLOR_GREEN, 10.5f)) {
+                gui::TextB(("#" + std::to_string(t.id())).c_str(), mX + 24, ty + 5, 11.5f, gui::BRAND_INDIGO);
+                std::string ttl = t.title(); if (ttl.size() > 48) ttl = ttl.substr(0, 45) + "...";
+                gui::TextB(ttl.c_str(), mX + 80, ty + 5, 12.5f, gui::TEXT_PRIMARY);
+                gui::TextR(toString(t.category()).c_str(), mX + 520, ty + 5, 11.5f, gui::TEXT_SECONDARY);
+                gui::Pill({ mX + 680, ty + 3, 70.0f, 20.0f }, toString(t.priority()).c_str(), t.priority() == Priority::HIGH ? gui::COLOR_RED_BG : gui::COLOR_AMBER_BG, t.priority() == Priority::HIGH ? gui::COLOR_RED : gui::COLOR_AMBER, 10.0f);
+                gui::Pill({ mX + 810, ty + 3, 80.0f, 20.0f }, toString(t.status()).c_str(), t.status() == TaskStatus::COMPLETED ? gui::COLOR_GREEN_BG : gui::SUBPANEL_BG, t.status() == TaskStatus::COMPLETED ? gui::COLOR_GREEN : gui::TEXT_SECONDARY, 10.0f);
+                if (t.status() != TaskStatus::COMPLETED && gui::Button({ mX + 940, ty + 2, 64.0f, 22.0f }, "Done", false, gui::SUBPANEL_BG, gui::COLOR_GREEN, 11.0f)) {
                     storage.toggleComplete(t.id());
                 }
-                if (gui::Button({ mX + 858, ty + 2, 60.0f, 22.0f }, "Alert", false, gui::SUBPANEL_BG, gui::BRAND_INDIGO, 10.5f)) {
+                if (gui::Button({ mX + 1012, ty + 2, 64.0f, 22.0f }, "Alert", false, gui::SUBPANEL_BG, gui::BRAND_INDIGO, 11.0f)) {
                     DeadlineAlert da{ t.id(), t.title(), t.priority(), 8, "Scheduled", "MANUAL", false };
                     AlertService::sendEmailAlert(emailCfg, da, &notice);
                 }
@@ -1065,12 +1065,12 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
             float ty = cfgR.y + cfgR.height + 16.0f;
             gui::TextB("UPCOMING DEADLINES RADAR", mX + 24, ty, 12.0f, gui::BRAND_INDIGO);
             ty += 22.0f;
-            gui::TextB("ID", mX + 24, ty, 11.0f, gui::TEXT_MUTED);
-            gui::TextB("TASK TITLE", mX + 70, ty, 11.0f, gui::TEXT_MUTED);
-            gui::TextB("PRIORITY", mX + 430, ty, 11.0f, gui::TEXT_MUTED);
-            gui::TextB("COUNTDOWN", mX + 540, ty, 11.0f, gui::TEXT_MUTED);
-            gui::TextB("DEADLINE DATE", mX + 680, ty, 11.0f, gui::TEXT_MUTED);
-            gui::TextB("DISPATCH EMAIL", mX + 830, ty, 11.0f, gui::TEXT_MUTED);
+            gui::TextB("ID", mX + 24, ty, 11.5f, gui::TEXT_MUTED);
+            gui::TextB("TASK TITLE", mX + 80, ty, 11.5f, gui::TEXT_MUTED);
+            gui::TextB("PRIORITY", mX + 500, ty, 11.5f, gui::TEXT_MUTED);
+            gui::TextB("COUNTDOWN", mX + 640, ty, 11.5f, gui::TEXT_MUTED);
+            gui::TextB("DEADLINE DATE", mX + 790, ty, 11.5f, gui::TEXT_MUTED);
+            gui::TextB("DISPATCH EMAIL", mX + 960, ty, 11.5f, gui::TEXT_MUTED);
             DrawLine(mX + 16, ty + 18, mX + mW - 16, ty + 18, gui::CARD_BORDER);
 
             ty += 26.0f;
@@ -1078,13 +1078,13 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
                 Rectangle rowR = { mX + 14, ty, mW - 28, 28.0f };
                 if (CheckCollisionPointRec(mouse, rowR)) DrawRectangleRounded(rowR, 0.15f, 4, gui::HOVER_ROW);
                 if (a.isOverdue || a.hoursLeft <= 24) DrawRectangle(rowR.x, rowR.y + 4, 3, rowR.height - 8, gui::COLOR_RED);
-                gui::TextB(("#" + std::to_string(a.taskId)).c_str(), mX + 24, ty + 5, 11.0f, gui::BRAND_INDIGO);
-                std::string ttl = a.taskTitle; if (ttl.size() > 38) ttl = ttl.substr(0, 35) + "...";
-                gui::TextB(ttl.c_str(), mX + 70, ty + 5, 12.0f, gui::TEXT_PRIMARY);
-                gui::Pill({ mX + 430, ty + 3, 65.0f, 20.0f }, toString(a.priority).c_str(), a.priority == Priority::HIGH ? gui::COLOR_RED_BG : gui::COLOR_AMBER_BG, a.priority == Priority::HIGH ? gui::COLOR_RED : gui::COLOR_AMBER, 9.5f);
-                gui::Pill({ mX + 540, ty + 3, 90.0f, 20.0f }, (std::to_string(a.hoursLeft) + "h remaining").c_str(), a.hoursLeft <= 24 ? gui::COLOR_RED_BG : gui::COLOR_AMBER_BG, a.hoursLeft <= 24 ? gui::COLOR_RED : gui::COLOR_AMBER, 9.5f);
-                gui::TextR(a.deadlineFormatted.c_str(), mX + 680, ty + 5, 11.0f, gui::TEXT_SECONDARY);
-                if (gui::Button({ mX + 830, ty + 2, 110.0f, 22.0f }, "Send Alert Email", false, gui::SUBPANEL_BG, gui::BRAND_INDIGO, 10.5f)) {
+                gui::TextB(("#" + std::to_string(a.taskId)).c_str(), mX + 24, ty + 5, 11.5f, gui::BRAND_INDIGO);
+                std::string ttl = a.taskTitle; if (ttl.size() > 45) ttl = ttl.substr(0, 42) + "...";
+                gui::TextB(ttl.c_str(), mX + 80, ty + 5, 12.5f, gui::TEXT_PRIMARY);
+                gui::Pill({ mX + 500, ty + 3, 70.0f, 20.0f }, toString(a.priority).c_str(), a.priority == Priority::HIGH ? gui::COLOR_RED_BG : gui::COLOR_AMBER_BG, a.priority == Priority::HIGH ? gui::COLOR_RED : gui::COLOR_AMBER, 10.0f);
+                gui::Pill({ mX + 640, ty + 3, 95.0f, 20.0f }, (std::to_string(a.hoursLeft) + "h remaining").c_str(), a.hoursLeft <= 24 ? gui::COLOR_RED_BG : gui::COLOR_AMBER_BG, a.hoursLeft <= 24 ? gui::COLOR_RED : gui::COLOR_AMBER, 10.0f);
+                gui::TextR(a.deadlineFormatted.c_str(), mX + 790, ty + 5, 11.5f, gui::TEXT_SECONDARY);
+                if (gui::Button({ mX + 960, ty + 2, 130.0f, 22.0f }, "Send Alert Email", false, gui::SUBPANEL_BG, gui::BRAND_INDIGO, 11.0f)) {
                     AlertService::sendEmailAlert(emailCfg, a, &notice);
                 }
                 ty += 32.0f;
@@ -1156,11 +1156,11 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
 
             auto hist = storage.loadHistory();
             float ty = mY + 60.0f;
-            gui::TextB("TIMESTAMP", mX + 24, ty, 11.0f, gui::TEXT_MUTED);
-            gui::TextB("TASK", mX + 170, ty, 11.0f, gui::TEXT_MUTED);
-            gui::TextB("TITLE", mX + 240, ty, 11.0f, gui::TEXT_MUTED);
-            gui::TextB("SCORE", mX + 660, ty, 11.0f, gui::TEXT_MUTED);
-            gui::TextB("BURNOUT RISK", mX + 760, ty, 11.0f, gui::TEXT_MUTED);
+            gui::TextB("TIMESTAMP", mX + 24, ty, 11.5f, gui::TEXT_MUTED);
+            gui::TextB("TASK", mX + 200, ty, 11.5f, gui::TEXT_MUTED);
+            gui::TextB("TITLE", mX + 280, ty, 11.5f, gui::TEXT_MUTED);
+            gui::TextB("SCORE", mX + 800, ty, 11.5f, gui::TEXT_MUTED);
+            gui::TextB("BURNOUT RISK", mX + 940, ty, 11.5f, gui::TEXT_MUTED);
             DrawLine(mX + 16, ty + 18, mX + mW - 16, ty + 18, gui::CARD_BORDER);
 
             ty += 24.0f;
@@ -1168,13 +1168,13 @@ void JarvisGUI::run(Storage& storage, UserState& userState, DecisionEngine& engi
                 const auto& h = hist[hi];
                 Rectangle rowR = { mX + 14, ty, mW - 28, 26.0f };
                 if (CheckCollisionPointRec(mouse, rowR)) DrawRectangleRounded(rowR, 0.15f, 4, gui::HOVER_ROW);
-                gui::TextR(h.timestamp.c_str(), mX + 24, ty + 4, 11.0f, gui::TEXT_SECONDARY);
-                gui::TextB(("#" + std::to_string(h.taskId)).c_str(), mX + 170, ty + 4, 11.0f, gui::BRAND_INDIGO);
-                std::string ttl = h.title; if (ttl.size() > 44) ttl = ttl.substr(0, 41) + "...";
-                gui::TextB(ttl.c_str(), mX + 240, ty + 4, 12.0f, gui::TEXT_PRIMARY);
+                gui::TextR(h.timestamp.c_str(), mX + 24, ty + 4, 11.5f, gui::TEXT_SECONDARY);
+                gui::TextB(("#" + std::to_string(h.taskId)).c_str(), mX + 200, ty + 4, 11.5f, gui::BRAND_INDIGO);
+                std::string ttl = h.title; if (ttl.size() > 50) ttl = ttl.substr(0, 47) + "...";
+                gui::TextB(ttl.c_str(), mX + 280, ty + 4, 12.5f, gui::TEXT_PRIMARY);
                 std::ostringstream scs; scs << std::fixed << std::setprecision(1) << h.score;
-                gui::TextB(scs.str().c_str(), mX + 660, ty + 4, 11.0f, gui::COLOR_GREEN);
-                gui::Pill({ mX + 760, ty + 2, 75.0f, 20.0f }, h.risk.c_str(), h.risk == "CRITICAL" ? gui::COLOR_RED_BG : gui::COLOR_GREEN_BG, h.risk == "CRITICAL" ? gui::COLOR_RED : gui::COLOR_GREEN, 9.5f);
+                gui::TextB(scs.str().c_str(), mX + 800, ty + 4, 12.0f, gui::COLOR_GREEN);
+                gui::Pill({ mX + 940, ty + 2, 85.0f, 20.0f }, h.risk.c_str(), h.risk == "CRITICAL" ? gui::COLOR_RED_BG : gui::COLOR_GREEN_BG, h.risk == "CRITICAL" ? gui::COLOR_RED : gui::COLOR_GREEN, 10.0f);
                 ty += 28.0f;
             }
         }
